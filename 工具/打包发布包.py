@@ -32,7 +32,7 @@ import zipfile
 ]
 
 # 打进包的顶层目录
-顶层目录 = ['ModData', '工具']
+顶层目录 = ['ModData', '工具', '转载工具']
 
 
 def 读版本号():

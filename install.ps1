@@ -65,17 +65,29 @@ function Test-GameDir([string]$dir) {
     } catch { return $false }
     if (-not $items) { return $false }
 
+    # 判据必须同时看「主程序 / 引擎文件」，不能只看有没有 SiNiSistar2_Data 目录。
+    # 原因：R18 内容补丁这类资源包解压后也带 SiNiSistar2_Data\StreamingAssets，
+    # 只看目录名会把它们当成游戏目录，结果 Mod 装进没有本体的空壳里。
+    $hasExe = $false
+    $hasData = $false
+    $hasEngine = $false
     $dataDirs = @()
     foreach ($it in $items) {
         if ($it.PSIsContainer) {
-            if ($it.Name -ieq 'SiNiSistar2_Data') { return $true }
-            if ($it.Name -like '*_Data') { $dataDirs += $it.FullName }
-        } elseif ($it.Name -ieq 'SiNiSistar2.exe') {
-            return $true
+            if ($it.Name -ieq 'SiNiSistar2_Data') { $hasData = $true }
+            elseif ($it.Name -like '*_Data') { $dataDirs += $it.FullName }
+        } else {
+            if ($it.Name -ieq 'SiNiSistar2.exe') { $hasExe = $true }
+            elseif ($it.Name -ieq 'UnityPlayer.dll' -or $it.Name -ieq 'GameAssembly.dll') { $hasEngine = $true }
         }
     }
 
-    # 只有在确实看到 *_Data 目录时才去读 app.info（小文件，读一次很快）
+    # 强判据一：主程序在，就是游戏目录
+    if ($hasExe) { return $true }
+    # 强判据二：Data 目录 + 引擎文件同时在 —— 排除只有资源包的补丁
+    if ($hasData -and $hasEngine) { return $true }
+
+    # 弱判据：其它 *_Data 目录的 app.info 里写着游戏名
     foreach ($d in $dataDirs) {
         $appInfo = Join-Path $d 'app.info'
         if (-not (Test-Path -LiteralPath $appInfo)) { continue }

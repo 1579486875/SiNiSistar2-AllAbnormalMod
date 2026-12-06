@@ -3,6 +3,17 @@ using UnityEngine.UI;
 
 namespace AllAbnormalMod;
 
+/// <summary>
+/// 面板里的一行状态：把「游戏侧的类型 + 数据」和「我们自己建的三个 UI 组件」绑在一起。
+///
+/// 为什么要有这个类：面板是运行时自建的，没有现成的数据源可绑。
+/// 每行需要记住 Type（用来调游戏 API）、Data（拿名字和最大等级）、
+/// 以及 NameText / StateText / Bg 三个我们自己 new 出来的组件指针 ——
+/// 每次刷新都要用它们改文字和底色，现查会变成每帧遍历几十个 Transform。
+///
+/// 字段全是 public 的（不是属性）：这是纯数据容器，没有校验逻辑，
+/// 加属性只会让 70 行的读写多绕一层，没有收益。
+/// </summary>
 public class StatusRow
 {
 	internal const string RowTag = "DYJ-CBWP-YD-XL/汐蓝";

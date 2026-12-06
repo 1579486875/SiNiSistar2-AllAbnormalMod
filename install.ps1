@@ -49,9 +49,13 @@ function Normalize-Path([string]$p) {
  所有 Unity 游戏都误判进来。用 app.info 既能排除别的 Unity 游戏，
  也能认出 exe / Data 目录被改过名的整合版。
  命中任一即可：
-   1) 存在 SiNiSistar2_Data 目录
-   2) 存在 SiNiSistar2.exe
+   1) 存在 SiNiSistar2.exe
+   2) 存在 SiNiSistar2_Data 目录，同时还有 UnityPlayer.dll 或 GameAssembly.dll
    3) 某个 *_Data 目录下的 app.info 里写着 SiNiSistar2
+
+ 第 2 条必须带上引擎文件，不能只看目录名 —— R18 内容补丁这类资源包解压后
+ 也带 SiNiSistar2_Data/StreamingAssets，只看目录名会把它当成游戏目录，
+ 结果 Mod 装进没有本体的空壳里（v1.0.27 修的就是这个）。
 #>
 function Test-GameDir([string]$dir) {
     if ([string]::IsNullOrWhiteSpace($dir)) { return $false }
@@ -431,7 +435,7 @@ function Remove-NestedResidue($gameDir) {
 function Set-OfflineGeneration([string]$cfgPath) {
     try {
         $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($cfgPath))
-        $new = [regex]::Replace($text, '(?m)^([ \t]*force_offline_generation[ \t]*=[ \t]*)false([ \t]*)(\r?)$', '${1}true${2}${3}')
+        $new = [regex]::Replace($text, '(?im)^([ \t]*force_offline_generation[ \t]*=[ \t]*)false([ \t]*)(\r?)$', '${1}true${2}${3}')
         if ($new -ceq $text) { return $false }
         [System.IO.File]::WriteAllText($cfgPath, $new, (New-Object System.Text.UTF8Encoding($false)))
         return $true
@@ -467,6 +471,9 @@ function Install-Into($gameDir) {
         Write-Host "    2. 把游戏文件夹改成纯英文名，或整个移到纯英文路径" -ForegroundColor White
         Write-Host "       （例：D:\Games\SiNiSistar2）" -ForegroundColor DarkGray
         Write-Host "    3. 再运行一次 install.bat" -ForegroundColor White
+        Write-Host ""
+        Write-Host "  * 只改外层的文件夹，游戏目录里面的东西一律别动 —— 尤其是" -ForegroundColor Red
+        Write-Host "    SiNiSistar2_Data 这个名字，改了就启动不了（会弹 Data folder not found）。" -ForegroundColor Red
         Write-Host ""
         Write-Host "  只改文件夹名不会丢存档，也不用重新下载游戏。" -ForegroundColor DarkGray
         Write-Host "==========================================================" -ForegroundColor Red
@@ -581,6 +588,22 @@ if ($GameDir) {
 Write-Host "正在自动查找游戏目录（最多 $SearchSeconds 秒）..." -ForegroundColor DarkGray
 $candidates = @(Get-AllCandidates)
 
+# -DryRun 在自动搜索这条路上也要生效，不然测试时会真的写盘
+if ($DryRun) {
+    Write-Host ""
+    Write-Host "=== -DryRun：只列出找到的候选目录，不安装 ===" -ForegroundColor Green
+    if ($candidates.Count -eq 0) {
+        Write-Host "  没找到任何候选" -ForegroundColor Yellow
+    } else {
+        for ($i = 0; $i -lt $candidates.Count; $i++) {
+            $v = Get-GameVersion $candidates[$i]
+            Write-Host ("  [{0}] {1}  (版本: {2})" -f ($i + 1), $candidates[$i], $v)
+        }
+    }
+    Write-Host ""
+    return
+}
+
 function Select-And-Install($list) {
     if ($list.Count -eq 1) {
         Write-Host ""
@@ -644,6 +667,6 @@ if (-not $done) {
 
     if (-not $done) {
         Write-Host ""
-        Write-Host "安装取消。可以加群或留言告诉我你的游戏装在哪，我来适配。" -ForegroundColor Yellow
+        Write-Host "安装取消。可以去视频评论区留言告诉我你的游戏装在哪，我来适配。" -ForegroundColor Yellow
     }
 }

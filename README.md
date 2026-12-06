@@ -77,6 +77,10 @@
 > | ✅ | `E:\SteamLibrary\steamapps\common\SiNiSistar 2` |
 >
 > 安装器会自动检查，发现非英文字符时先用红字警告。只改文件夹名不会丢存档，也不用重新下载游戏。
+>
+> **⚠️ 只改外层的文件夹名。** 游戏目录里面的东西一律别动，尤其是 `SiNiSistar2_Data` ——
+> 它是游戏的数据目录，改个名字游戏就启动不了（会弹 `Data folder not found`）。
+> 已经有玩家把它改成 `SiNiSistar2_Data-备份`，结果游戏直接打不开了。
 
 1. 双击运行本文件夹里的 `install.bat`
 2. 安装器自动查找游戏目录：先读 Steam 注册表与 `libraryfolders.vdf`，再查卸载注册表，

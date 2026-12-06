@@ -132,7 +132,7 @@ public class Main : MelonMod
 
 	private static readonly System.Collections.Generic.Dictionary<int, float> _loadRequestTime = new System.Collections.Generic.Dictionary<int, float>();
 
-	private const int MaxAutoLoadAttempts = 3;
+	private const int MaxAutoLoadAttempts = 8;
 
 	private const float LoadWaitTimeout = 8f;
 
@@ -1778,6 +1778,22 @@ public class Main : MelonMod
 		}
 		if (row.Data == null)
 		{
+			// 数据还没到。分两种情况：
+			//   ① 还在自动加载中 -> 什么都不提示，等它自己好；
+			//   ② 自动重试已经放弃（界面上显示 ✗）-> 玩家这一下是主动要求再试。
+			//      旧写法两种情况都只是再发一次请求、界面毫无反馈，玩家会以为点了没反应。
+			int tid = (int)row.Type;
+			bool gaveUp = _loadAttempts.TryGetValue(tid, out int failures) && failures >= MaxAutoLoadAttempts;
+			if (gaveUp)
+			{
+				// 清零重试计数，把这一行从 ✗ 拉回 …，然后重新发一次请求。
+				_loadAttempts.Remove(tid);
+				_loadRequested.Remove(tid);
+				_loadRequestTime.Remove(tid);
+				RefreshRows();
+				ShowHintWarning("「" + GetDisplayName(tid) + "」的数据没加载出来，已重新尝试，等一两秒看看");
+				MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] manual reload requested for type " + tid + " after " + failures + " auto attempts.");
+			}
 			EnsureTypeLoaded(row.Type);
 			return;
 		}
@@ -2118,30 +2134,47 @@ public class Main : MelonMod
 			}
 			if (_loadRequested.Contains(type))
 			{
-				// 超过 8 秒仍未加载完成，视为请求丢失，允许重新请求。
+				// 超过 LoadWaitTimeout 仍未完成，视为请求丢失。
 				if (_loadRequestTime.TryGetValue(type, out var requestTime) && !(Time.time - requestTime > LoadWaitTimeout))
 				{
 					continue;
 				}
 				_loadRequested.Remove(type);
 				_loadRequestTime.Remove(type);
+				// 超时之后先确认数据是不是其实已经到位了 —— 游戏那边可能已经加载完，
+				// 只是我们没收到通知。到了就直接放过，不算一次失败；否则才记失败。
+				// （旧写法不看数据，超时即 +1，慢一点的机器容易在 16 秒内把次数耗光。）
+				if (TryGetData(statusRow.Type) != null)
+				{
+					continue;
+				}
+				_loadAttempts.TryGetValue(type, out var timedOut);
+				_loadAttempts[type] = timedOut + 1;
+				if (timedOut + 1 >= MaxAutoLoadAttempts)
+				{
+					continue;
+				}
 			}
-			_loadAttempts.TryGetValue(type, out var attempts);
-			// 每种类型最多自动尝试这么多次，超过就不再重试（避免对着一个加载不了的类型反复发请求）。
-			if (attempts < MaxAutoLoadAttempts)
+			else
 			{
-				_loadAttempts[type] = attempts + 1;
-				if (!EnsureTypeLoaded(statusRow.Type))
+				_loadAttempts.TryGetValue(type, out var attempts);
+				// 每种类型最多自动尝试这么多次，超过就不再重试（避免对着一个加载不了的类型反复发请求）。
+				// 玩家点一下那一行会清零重试计数（见 ApplyLevel），所以「放弃」不是永久的。
+				if (attempts >= MaxAutoLoadAttempts)
 				{
-					_lazyLoadCooldown = Time.time + 1f;
+					continue;
 				}
-				else
-				{
-					_lazyLoadCooldown = Time.time + 0.15f;
-				}
-				// 每帧最多发起一次加载请求，避免卡顿。
-				break;
 			}
+			if (!EnsureTypeLoaded(statusRow.Type))
+			{
+				_lazyLoadCooldown = Time.time + 1f;
+			}
+			else
+			{
+				_lazyLoadCooldown = Time.time + 0.15f;
+			}
+			// 每帧最多发起一次加载请求，避免卡顿。
+			break;
 		}
 	}
 }

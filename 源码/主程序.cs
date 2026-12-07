@@ -94,6 +94,9 @@ public class Main : MelonMod
 	private static float _lastTickErrorTime;
 
 	private static float _tickCooldown;
+	// 【v1.0.31】热路径异常上报的节流状态（ReportHotPathException 用）
+	private static string _lastHotPathErrorKey;
+	private static float _lastHotPathErrorTime;
 
 	private static float _lastRefresh;
 
@@ -366,10 +369,27 @@ public class Main : MelonMod
 		}
 	}
 
+	/// <summary>
+	/// 【v1.0.31 新增】热路径（每帧调用）的异常上报：按 15 秒节流记一次，
+	/// 并让调用方冷却 2 秒再试。取代原来的空 catch —— 空 catch 会把
+	/// 持续异常变成「每帧构造异常 + 每帧吞掉」，既卡又永远查不出原因。
+	/// </summary>
+	private static void ReportHotPathException(string where, Exception ex)
+	{
+		_tickCooldown = Time.unscaledTime + 2f;
+		string key = where + "|" + ex.GetType().Name;
+		if (key != _lastHotPathErrorKey || Time.unscaledTime - _lastHotPathErrorTime > 15f)
+		{
+			_lastHotPathErrorKey = key;
+			_lastHotPathErrorTime = Time.unscaledTime;
+			MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] hot path " + where + " threw " + ex.GetType().Name + ": " + ex.Message);
+		}
+	}
+
 	/// <summary>MelonLoader 每帧回调：带冷却地调用 Tick()，并把反复出现的异常降频打印。</summary>
 	public override void OnUpdate()
 	{
-		if (Time.time < _tickCooldown)
+		if (Time.unscaledTime < _tickCooldown)
 		{
 			return;
 		}
@@ -380,13 +400,13 @@ public class Main : MelonMod
 		catch (Exception ex)
 		{
 			// 出错后冷却 2 秒，避免每帧抛异常导致日志刷屏。
-			_tickCooldown = Time.time + 2f;
+			_tickCooldown = Time.unscaledTime + 2f;
 			string message = ex.Message;
 			// 同一条错误信息 15 秒内只打印一次。
-			if (message != _lastTickError || Time.time - _lastTickErrorTime > 15f)
+			if (message != _lastTickError || Time.unscaledTime - _lastTickErrorTime > 15f)
 			{
 				_lastTickError = message;
-				_lastTickErrorTime = Time.time;
+				_lastTickErrorTime = Time.unscaledTime;
 				MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] Tick skipped (manager access restricted): " + message);
 			}
 		}
@@ -480,7 +500,7 @@ public class Main : MelonMod
 			return true;
 		}
 		_loadRequested.Add(typeId);
-		_loadRequestTime[typeId] = Time.time;
+		_loadRequestTime[typeId] = Time.unscaledTime;
 		if (!_signatureLoggedLoad)
 		{
 			_signatureLoggedLoad = true;
@@ -560,11 +580,11 @@ public class Main : MelonMod
 		}
 		_condCached = null;
 		// 0.5 秒内不重复搜索图鉴 UI，避免每帧遍历对象树。
-		if (Time.time < _condSearchCooldown)
+		if (Time.unscaledTime < _condSearchCooldown)
 		{
 			return null;
 		}
-		_condSearchCooldown = Time.time + 0.5f;
+		_condSearchCooldown = Time.unscaledTime + 0.5f;
 		try
 		{
 			GalleryManager gallery = ManagerList.Gallery;
@@ -609,11 +629,11 @@ public class Main : MelonMod
 			}
 			_kbCache = null;
 		}
-		if (Time.time < _kbRetryTime)
+		if (Time.unscaledTime < _kbRetryTime)
 		{
 			return null;
 		}
-		_kbRetryTime = Time.time + 1f;
+		_kbRetryTime = Time.unscaledTime + 1f;
 		try
 		{
 			_kbCache = Keyboard.current;
@@ -627,7 +647,7 @@ public class Main : MelonMod
 	/// <summary>面板主循环：负责面板重建、显示与隐藏、按需加载，以及行的节流刷新。</summary>
 	private static void Tick()
 	{
-		if (_hintWarnUntil > 0f && Time.time >= _hintWarnUntil)
+		if (_hintWarnUntil > 0f && Time.unscaledTime >= _hintWarnUntil)
 		{
 			RestoreHint();
 		}
@@ -636,8 +656,12 @@ public class Main : MelonMod
 			// 每帧最多构建 6 行，避免一次性生成大量 UI 造成卡顿。
 			PanelBuilder.StepPendingRows(6);
 		}
-		catch
+		catch (Exception ex)
 		{
+			// 【v1.0.31 修复】原来是空 catch：若这里每帧抛同一个异常，
+			// 会变成每帧构造异常 + 每帧吞掉，既违背零帧率影响，也永久不留痕迹。
+			// 现在按 15 秒节流记一次，并冷却 2 秒（与 OnUpdate 的策略一致）。
+			ReportHotPathException("StepPendingRows", ex);
 		}
 		if (!_apiChecked)
 		{
@@ -682,7 +706,7 @@ public class Main : MelonMod
 		}
 		if (UI == null || UI.Root == null)
 		{
-			if (Time.time >= _buildCooldownUntil)
+			if (Time.unscaledTime >= _buildCooldownUntil)
 			{
 				try
 				{
@@ -694,7 +718,7 @@ public class Main : MelonMod
 				if (!BuildUI())
 				{
 					_buildFailCount++;
-					_buildCooldownUntil = Time.time + ((_buildFailCount >= 5) ? 30f : 2f);
+					_buildCooldownUntil = Time.unscaledTime + ((_buildFailCount >= 5) ? 30f : 2f);
 					if (_buildFailCount == 1 || _buildFailCount % 10 == 0)
 					{
 						MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] Panel build failed (x" + _buildFailCount + ", reason: " + (string.IsNullOrEmpty(PanelBuilder.LastError) ? "unknown" : PanelBuilder.LastError) + ")");
@@ -712,10 +736,10 @@ public class Main : MelonMod
 		}
 		if (Rows.Count == 0 && !PanelBuilder.HasPendingRows)
 		{
-			if (!(Time.time < _buildCooldownUntil))
+			if (!(Time.unscaledTime < _buildCooldownUntil))
 			{
 				_buildFailCount++;
-				_buildCooldownUntil = Time.time + ((_buildFailCount >= 5) ? 30f : 2f);
+				_buildCooldownUntil = Time.unscaledTime + ((_buildFailCount >= 5) ? 30f : 2f);
 				if (_buildFailCount == 1 || _buildFailCount % 10 == 0)
 				{
 					MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] panel has 0 rows built (build aborted?), rebuilding (x" + _buildFailCount + ").");
@@ -791,12 +815,14 @@ public class Main : MelonMod
 			_pendingConfirmType = 0;
 		}
 		try
-		{
-			StepLazyLoad();
-		}
-		catch
-		{
-		}
+{
+	StepLazyLoad();
+}
+catch (Exception ex)
+{
+	// 【v1.0.31 修复】同 StepPendingRows：不再空吞。
+	ReportHotPathException("StepLazyLoad", ex);
+}
 		// 面板开着时定期检查「当前挂着的高危状态」，作为第二道提醒。
 		try
 		{
@@ -805,7 +831,7 @@ public class Main : MelonMod
 		catch
 		{
 		}
-		float time = Time.time;
+		float time = Time.unscaledTime;
 		// 游戏侧数据发生变化时才重建激活集合。
 		if (_activeSetDirty && GetAbnormalList() != null)
 		{
@@ -1700,11 +1726,11 @@ public class Main : MelonMod
 	/// </summary>
 	private static void StepSaveRiskNotice()
 	{
-		if (Time.time < _riskNoticeCooldown)
+		if (Time.unscaledTime < _riskNoticeCooldown)
 		{
 			return;
 		}
-		_riskNoticeCooldown = Time.time + 1f;
+		_riskNoticeCooldown = Time.unscaledTime + 1f;
 		if (_activeTypes.Count == 0)
 		{
 			return;
@@ -1732,7 +1758,7 @@ public class Main : MelonMod
 	private static void ShowHintWarning(string message, bool armed)
 	{
 		// 6 秒后由 Tick 调用 RestoreHint 还原提示栏。
-		_hintWarnUntil = Time.time + HintWarnSeconds;
+		_hintWarnUntil = Time.unscaledTime + HintWarnSeconds;
 		try
 		{
 			if (UI != null && UI.HintText != null)
@@ -1877,6 +1903,26 @@ public class Main : MelonMod
 				catch (Exception ex)
 				{
 					MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] protection pair swap failed: type " + oppositeType + ", msg=" + ex.Message);
+					// 【v1.0.31 修复】fail-open → fail-closed：
+					// 移除旧加护失败时若继续往下走，会走到 AddAbnormal 把新加护加上，
+					// 结果两个互斥状态同时存在，与「二选一」的设计相悖。
+					// 所以这里必须验证「确实归零」才放行。
+					ShowHintWarning("「" + GetDisplayName((int)row.Type) + "」需要先移除护符互斥的另一项，但移除失败，本次未切换。");
+					return;
+				}
+				
+				// 【v1.0.31 修复】移除后立即验证确实归零，防止 API 静默失败。
+				if (oppositeLevel > 0)
+				{
+					int oppositeLeft = -1;
+					try { oppositeLeft = abnormalList.GetAbnormalLevel((AbnormalType)oppositeType); }
+					catch { }
+					if (oppositeLeft > 0)
+					{
+						MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] protection pair: opposite type " + oppositeType + " still at level " + oppositeLeft + " after RemoveAbnormal; aborting swap.");
+						ShowHintWarning("「" + GetDisplayName((int)row.Type) + "」与当前护符互斥，但旧的那项没能移除（仍为 Lv" + oppositeLeft + "），本次未切换。请再点一次试试。");
+						return;
+					}
 				}
 			}
 		}
@@ -2145,7 +2191,7 @@ public class Main : MelonMod
 	/// <summary>每帧最多发起一次按需加载：只处理可视区附近且尚未取得数据的行。</summary>
 	private static void StepLazyLoad()
 	{
-		if (Time.time < _lazyLoadCooldown || UI == null || Rows.Count == 0)
+		if (Time.unscaledTime < _lazyLoadCooldown || UI == null || Rows.Count == 0)
 		{
 			return;
 		}
@@ -2172,7 +2218,7 @@ public class Main : MelonMod
 			if (_loadRequested.Contains(type))
 			{
 				// 超过 LoadWaitTimeout 仍未完成，视为请求丢失。
-				if (_loadRequestTime.TryGetValue(type, out var requestTime) && !(Time.time - requestTime > LoadWaitTimeout))
+				if (_loadRequestTime.TryGetValue(type, out var requestTime) && !(Time.unscaledTime - requestTime > LoadWaitTimeout))
 				{
 					continue;
 				}
@@ -2211,11 +2257,11 @@ public class Main : MelonMod
 			}
 			if (!EnsureTypeLoaded(statusRow.Type))
 			{
-				_lazyLoadCooldown = Time.time + 1f;
+				_lazyLoadCooldown = Time.unscaledTime + 1f;
 			}
 			else
 			{
-				_lazyLoadCooldown = Time.time + 0.15f;
+				_lazyLoadCooldown = Time.unscaledTime + 0.15f;
 			}
 			// 每帧最多发起一次加载请求，避免卡顿。
 			break;

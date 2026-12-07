@@ -143,11 +143,11 @@ public class PanelInput : MonoBehaviour
 			}
 			_kb = null;
 		}
-		if (Time.time < _kbRetry)
+		if (Time.unscaledTime < _kbRetry)
 		{
 			return null;
 		}
-		_kbRetry = Time.time + 1f;
+		_kbRetry = Time.unscaledTime + 1f;
 		try
 		{
 			_kb = Keyboard.current;
@@ -177,11 +177,11 @@ public class PanelInput : MonoBehaviour
 			}
 			_mouse = null;
 		}
-		if (Time.time < _mouseRetry)
+		if (Time.unscaledTime < _mouseRetry)
 		{
 			return null;
 		}
-		_mouseRetry = Time.time + 1f;
+		_mouseRetry = Time.unscaledTime + 1f;
 		try
 		{
 			_mouse = Mouse.current;
@@ -231,7 +231,8 @@ public class PanelInput : MonoBehaviour
 		}
 		bool moveUp = wPressed || (wHeld && moveRepeatReady);
 		bool moveDown = sPressed || (sHeld && moveRepeatReady);
-		if (moveUp || moveDown)
+		// 【v1.0.31 修复】改成 XOR：W+S 同按视为「取消」，避免三元表达式固定取向上。
+		if (moveUp ^ moveDown)
 		{
 			if (!_hasSelection)
 			{
@@ -270,13 +271,14 @@ public class PanelInput : MonoBehaviour
 		{
 			_repeatLevelTimer -= RepeatInterval;
 		}
-		if (levelDownPressed || (levelDownHeld && levelRepeatReady))
+		// 【v1.0.31 修复】原来两个独立 if 会在 A+D（或 -/+）同按时各执行一次，
+		// 一轮连发触发两遍 Remove/Down/Add 与两遍观察者通知 —— 数值看似没变，
+		// 但对游戏状态产生了真实的双份副作用。改成 XOR：双按视为「取消」。
+		bool levelDown = levelDownPressed || (levelDownHeld && levelRepeatReady);
+		bool levelUp = levelUpPressed || (levelUpHeld && levelRepeatReady);
+		if (levelDown ^ levelUp)
 		{
-			AdjustLevel(-1);
-		}
-		if (levelUpPressed || (levelUpHeld && levelRepeatReady))
-		{
-			AdjustLevel(1);
+			AdjustLevel(levelUp ? 1 : (-1));
 		}
 		// 打开面板的那一帧不响应关闭键，否则开与关会在同一帧互相抵消。
 		if (Main.OpenedFrame != Time.frameCount && (keyboard.homeKey.wasPressedThisFrame || keyboard.deleteKey.wasPressedThisFrame || keyboard.backspaceKey.wasPressedThisFrame))

@@ -37,8 +37,14 @@ function Normalize-Path([string]$p) {
     if ([string]::IsNullOrWhiteSpace($p)) { return "" }
     $p = $p.Trim()
     $p = $p.Trim('"').Trim("'").Trim()
+    # 展开 ~ 开头：Test-Path -LiteralPath 不会替你展开，玩家从教程里复制的路径常带这个
+    if ($p -eq '~') { $p = $HOME }
+    elseif ($p -like '~\*' -or $p -like '~/*') { $p = Join-Path $HOME $p.Substring(2) }
     $p = $p -replace '/', '\'
     $p = $p.TrimEnd('\')
+    # 只填了盘根（C:\ 变成 C:）：TrimEnd 把反斜杠吃掉了，而 PowerShell 里 'C:' 指的是
+    # 「C 盘当前目录」而不是根目录，Find-GameUnder 会从错误的位置开始找。补回来。
+    if ($p -match '^[A-Za-z]:$') { $p = $p + '\' }
     return $p
 }
 
@@ -138,8 +144,13 @@ function Find-GameUnder {
 
         $subs = $null
         try {
-            $subs = Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue |
-                    Select-Object -First $maxChildren
+            $subs = Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue
+            # 截断之前先让「名字像这个游戏」的排前面。原来直接 -First 是取文件系统
+            # 枚举顺序的前 N 个，父目录里有 200+ 个子目录时，排在后面的游戏目录会被静默丢掉。
+            if ($subs -and $subs.Count -gt $maxChildren) {
+                $subs = @($subs | Sort-Object { if ($_.Name -match 'sinistar|sini|シニシスタ|sisis') { 0 } else { 1 } } |
+                                 Select-Object -First $maxChildren)
+            }
         } catch { continue }
         if (-not $subs) { continue }
 
@@ -399,10 +410,27 @@ function Sync-Tree($srcDir, $dstDir) {
         $targetParent = Split-Path $target -Parent
         if (-not (Test-Path $targetParent)) { New-Item -ItemType Directory -Path $targetParent -Force | Out-Null }
         $needCopy = $true
-        if (Test-Path $target) {
-            try { if ((Get-Item $target).Length -eq $f.Length) { $needCopy = $false } } catch { }
+        if (Test-Path -LiteralPath $target) {
+            try {
+                $dst = Get-Item -LiteralPath $target
+                # 判据从「只看大小」升级成「大小 + 修改时间都相同」。
+                # 只看大小的坑：语言包里改一个词（同字节数替换）新旧文件大小完全一样，
+                # 于是这个文件永远不会被更新，而安装器照样打印「更新完成」——假成功。
+                if ($dst.Length -eq $f.Length -and $dst.LastWriteTimeUtc -eq $f.LastWriteTimeUtc) {
+                    $needCopy = $false
+                }
+            } catch { }
         }
-        if ($needCopy) { Copy-Item $f.FullName $target -Force; $copied++ } else { $skipped++ }
+        if ($needCopy) {
+            try {
+                Copy-Item -LiteralPath $f.FullName -Destination $target -Force -ErrorAction Stop
+                $copied++
+            } catch {
+                # 复制失败（最常见是游戏开着、文件被占用）：必须中断，
+                # 否则会留下「一半旧一半新」的状态。
+                throw "写入 $target 失败：$($_.Exception.Message)"
+            }
+        } else { $skipped++ }
     }
     return @{ Copied = $copied; Skipped = $skipped }
 }
@@ -412,9 +440,12 @@ function Sync-Tree($srcDir, $dstDir) {
 # 而且真正该更新的依赖根本没更新到）。这里认出来就清掉。
 function Remove-NestedResidue($gameDir) {
     $nested = Join-Path $gameDir "MelonLoader\MelonLoader"
-    if (-not (Test-Path (Join-Path $nested "net6\MelonLoader.dll"))) { return $false }
+    # 判据：这个嵌套目录存在就清。正常安装绝不可能产生 MelonLoader\MelonLoader。
+    # 原来要求 net6\MelonLoader.dll 存在才清 —— 玩家删过那个文件、或只有 net35/net472 时
+    # 会被判成「无残留」而跳过，几十 MB 垃圾一直留着。
+    if (-not (Test-Path -LiteralPath $nested -PathType Container)) { return $false }
     try {
-        Remove-Item $nested -Recurse -Force -ErrorAction Stop
+        Remove-Item -LiteralPath $nested -Recurse -Force -ErrorAction Stop
         return $true
     } catch {
         return $false
@@ -455,6 +486,49 @@ function Test-NonAsciiPath([string]$dir) {
 function Install-Into($gameDir) {
     $srcRoot = Join-Path $PSScriptRoot "ModData"
 
+    # ---- 装之前先查两个会直接导致失败的环境问题，别等写一半才炸 ----
+    if (-not $DryRun) {
+        # ① 游戏开着：Mods\AllAbnormalMod.dll 和 MelonLoader 的 dll 都被锁，
+        #    写到一半必然抛异常，留下「框架新、mod 旧」这类半更新状态。
+        $running = @(Get-Process -Name "SiNiSistar2" -ErrorAction SilentlyContinue)
+        if ($running.Count -gt 0) {
+            Write-Host ""
+            Write-Host "==========================================================" -ForegroundColor Red
+            Write-Host "  【重要】游戏正在运行，现在装会失败" -ForegroundColor Red
+            Write-Host ""
+            Write-Host "  安装要覆盖 Mods\AllAbnormalMod.dll 和 MelonLoader 里的文件，" -ForegroundColor Yellow
+            Write-Host "  游戏开着的时候这些文件是锁住的，写不进去。" -ForegroundColor Yellow
+            Write-Host "  更麻烦的是会装到一半中断 —— 框架换了、mod 没换，反而更乱。" -ForegroundColor Yellow
+            Write-Host ""
+            Write-Host "  请先关掉游戏，再重新运行 install.bat。" -ForegroundColor White
+            Write-Host "==========================================================" -ForegroundColor Red
+            Write-Host ""
+            return
+        }
+
+        # ② 游戏在 Program Files 下：普通权限写不进去（Steam 默认库就在这儿）
+        if ($gameDir -match '^[A-Za-z]:\\Program Files( \(x86\))?\\') {
+            $isAdmin = $false
+            try {
+                $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            } catch { }
+            if (-not $isAdmin) {
+                Write-Host ""
+                Write-Host "==========================================================" -ForegroundColor Red
+                Write-Host "  【重要】游戏装在 Program Files 下，需要管理员权限" -ForegroundColor Red
+                Write-Host ""
+                Write-Host "    $gameDir" -ForegroundColor Yellow
+                Write-Host ""
+                Write-Host "  Program Files 对普通用户是只读的，安装会报「拒绝访问」。" -ForegroundColor Yellow
+                Write-Host ""
+                Write-Host "  办法：右键 install.bat，选「以管理员身份运行」。" -ForegroundColor White
+                Write-Host "==========================================================" -ForegroundColor Red
+                Write-Host ""
+                return
+            }
+        }
+    }
+
     if ((Test-NonAsciiPath $gameDir) -and -not $DryRun) {
         Write-Host ""
         Write-Host "==========================================================" -ForegroundColor Red
@@ -480,6 +554,7 @@ function Install-Into($gameDir) {
         Write-Host ""
         $go = "n"
         try { $go = Read-Host "  仍然要装到这个目录吗？（装好后面板一样打不开）(y/N)" } catch { }
+        if ($null -ne $go) { $go = $go.Trim() }
         if ($go -ne "y" -and $go -ne "Y") {
             Write-Host ""
             Write-Host "  已取消。请先把游戏移到纯英文路径，再运行安装器。" -ForegroundColor Yellow
@@ -521,20 +596,52 @@ function Install-Into($gameDir) {
     # version.dll 有 11 MB，同版本重复运行时没必要再写一遍：大小一致就跳过
     $verSrc = Join-Path $srcRoot "version.dll"
     $verDst = Join-Path $gameDir "version.dll"
-    if (-not (Test-Path $verDst) -or (Get-Item $verDst).Length -ne (Get-Item $verSrc).Length) {
-        Copy-Item $verSrc $verDst -Force
+    $needVer = $true
+    if (Test-Path -LiteralPath $verDst) {
+        try {
+            $d = Get-Item -LiteralPath $verDst
+            $s = Get-Item -LiteralPath $verSrc
+            if ($d.Length -eq $s.Length -and $d.LastWriteTimeUtc -eq $s.LastWriteTimeUtc) { $needVer = $false }
+        } catch { }
     }
-    $r1 = Sync-Tree (Join-Path $srcRoot "MelonLoader") (Join-Path $gameDir "MelonLoader")
-    Write-Host "      写入 $($r1.Copied) 个，跳过 $($r1.Skipped) 个已是最新的"
+    if ($needVer) {
+        try {
+            Copy-Item -LiteralPath $verSrc -Destination $verDst -Force -ErrorAction Stop
+        } catch {
+            Write-Host "      写入 version.dll 失败：$($_.Exception.Message)" -ForegroundColor Red
+            Write-Host "      请确认游戏已关闭后重试。" -ForegroundColor Yellow
+            return
+        }
+    }
+    try {
+        $r1 = Sync-Tree (Join-Path $srcRoot "MelonLoader") (Join-Path $gameDir "MelonLoader")
+        Write-Host "      写入 $($r1.Copied) 个，跳过 $($r1.Skipped) 个已是最新的"
+    } catch {
+        Write-Host "      同步 MelonLoader 失败：$($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "      请确认游戏已关闭后重试。" -ForegroundColor Yellow
+        return
+    }
     Write-Host "[2/4] 安装 Mod 插件..."
     $modDir = Join-Path $gameDir "Mods"
     if (-not (Test-Path $modDir)) { New-Item -ItemType Directory -Path $modDir -Force | Out-Null }
-    Copy-Item (Join-Path $srcRoot "Mods\AllAbnormalMod.dll") (Join-Path $modDir "AllAbnormalMod.dll") -Force
+    try {
+        Copy-Item -LiteralPath (Join-Path $srcRoot "Mods\AllAbnormalMod.dll") -Destination (Join-Path $modDir "AllAbnormalMod.dll") -Force -ErrorAction Stop
+    } catch {
+        Write-Host "      写入 AllAbnormalMod.dll 失败：$($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "      请确认游戏已关闭后重试。" -ForegroundColor Yellow
+        return
+    }
     Write-Host "[3/4] 安装简体中文语言包..."
     $lcDir = Join-Path $gameDir "Mod\Localize\ZH_CN"
     if (-not (Test-Path $lcDir)) { New-Item -ItemType Directory -Path $lcDir -Force | Out-Null }
-    $r3 = Sync-Tree (Join-Path $srcRoot "Localize\ZH_CN") $lcDir
-    Write-Host "      写入 $($r3.Copied) 个，跳过 $($r3.Skipped) 个已是最新的"
+    try {
+        $r3 = Sync-Tree (Join-Path $srcRoot "Localize\ZH_CN") $lcDir
+        Write-Host "      写入 $($r3.Copied) 个，跳过 $($r3.Skipped) 个已是最新的"
+    } catch {
+        Write-Host "      同步语言包失败：$($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "      请确认游戏已关闭后重试。" -ForegroundColor Yellow
+        return
+    }
     Write-Host "[4/4] 检查 MelonLoader 配置..."
     $loaderCfg = Join-Path $gameDir "UserData\Loader.cfg"
     if (Test-Path $loaderCfg) {
@@ -617,7 +724,9 @@ function Select-And-Install($list) {
         $ver = Get-GameVersion $list[$i]
         Write-Host "  [$($i+1)] $($list[$i])  (版本: $ver)"
     }
-    $sel = Read-Host "输入编号 (1-$($list.Count))，直接回车取消"
+    $sel = $null
+    try { $sel = Read-Host "输入编号 (1-$($list.Count))，直接回车取消" } catch { }
+    if ($null -ne $sel) { $sel = $sel.Trim() }
     $idx = 0
     if ([int]::TryParse($sel, [ref]$idx) -and $idx -ge 1 -and $idx -le $list.Count) {
         Install-Into $list[$idx-1]
@@ -650,7 +759,8 @@ if (-not $done) {
     Write-Host ""
 
     for ($attempt = 1; $attempt -le 5; $attempt++) {
-        $manual = Read-Host "请粘贴或拖入游戏目录（直接回车退出）"
+        $manual = $null
+        try { $manual = Read-Host "请粘贴或拖入游戏目录（直接回车退出）" } catch { }
         if ([string]::IsNullOrWhiteSpace($manual)) {
             Write-Host "已取消安装。" -ForegroundColor Yellow
             break

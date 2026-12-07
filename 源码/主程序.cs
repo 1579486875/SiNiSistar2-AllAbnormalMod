@@ -671,6 +671,14 @@ public class Main : MelonMod
 			Rows.Clear();
 			_buildCooldownUntil = 0f;
 			_buildFailCount = 0;
+			// 面板是按旧分辨率建的，行全被丢弃、重建后会重新加载数据。
+			// 加载状态必须一起清：否则上次「已放弃重试（8 次）」的类型会在新面板里
+			// 一上来就显示 ✗，而且要等玩家手动点才会再试 —— 换个分辨率反而更糟。
+			_loadRequested.Clear();
+			_loadAttempts.Clear();
+			_loadRequestTime.Clear();
+			_lazyLoadCooldown = 0f;
+			_pendingConfirmType = 0;
 		}
 		if (UI == null || UI.Root == null)
 		{
@@ -1778,22 +1786,10 @@ public class Main : MelonMod
 		}
 		if (row.Data == null)
 		{
-			// 数据还没到。分两种情况：
-			//   ① 还在自动加载中 -> 什么都不提示，等它自己好；
-			//   ② 自动重试已经放弃（界面上显示 ✗）-> 玩家这一下是主动要求再试。
-			//      旧写法两种情况都只是再发一次请求、界面毫无反馈，玩家会以为点了没反应。
-			int tid = (int)row.Type;
-			bool gaveUp = _loadAttempts.TryGetValue(tid, out int failures) && failures >= MaxAutoLoadAttempts;
-			if (gaveUp)
-			{
-				// 清零重试计数，把这一行从 ✗ 拉回 …，然后重新发一次请求。
-				_loadAttempts.Remove(tid);
-				_loadRequested.Remove(tid);
-				_loadRequestTime.Remove(tid);
-				RefreshRows();
-				ShowHintWarning("「" + GetDisplayName(tid) + "」的数据没加载出来，已重新尝试，等一两秒看看");
-				MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] manual reload requested for type " + tid + " after " + failures + " auto attempts.");
-			}
+			// 正常情况下走不到这里 —— 两个调用点（ToggleRow / AdjustRowLevel）都在
+			// Data == null 时提前 return 了，真正的手动重试在 RetryIfGaveUp 里做。
+			// 保留这段是防御：万一以后有人直接调 ApplyLevel，至少不会对空数据下手。
+			RetryIfGaveUp(row);
 			EnsureTypeLoaded(row.Type);
 			return;
 		}
@@ -2030,10 +2026,15 @@ public class Main : MelonMod
 		// 数据尚未加载：先发起按需加载，本次点击不处理。
 		if (row.Data == null)
 		{
+			// 已放弃重试（显示 ✗）的，这一下点击就等于「再给我一次机会」：
+			// RetryIfGaveUp 会清零计数并弹提示；否则只是再发一次请求、弹「还在加载」。
+			bool retried = RetryIfGaveUp(row);
 			EnsureTypeLoaded(row.Type);
 			// 光 return 的话屏幕上毫无反馈，玩家会以为点了没反应 / 功能坏了。
-			// 文案按「还在加载 / 已放弃重试」分开给，见 LoadingHintFor。
-			ShowHintWarning(LoadingHintFor((int)row.Type));
+			if (!retried)
+			{
+				ShowHintWarning(LoadingHintFor((int)row.Type));
+			}
 			return;
 		}
 		int currentLevel = 0;
@@ -2049,6 +2050,38 @@ public class Main : MelonMod
 		{
 		}
 		ApplyLevel(row, (currentLevel <= 0) ? 1 : 0);
+	}
+
+	/// <summary>
+	/// 数据还没到手、玩家又点了一次：如果自动重试已经放弃（状态栏显示 ✗），
+	/// 就把重试计数清零、重新发一次请求，让这一行有机会自己好起来。
+	///
+	/// 为什么单独抽成方法、而不是写在 ApplyLevel 里：
+	/// ApplyLevel 的两个调用点（ToggleRow / AdjustRowLevel）都在 Data == null 时
+	/// 提前 return 了，根本走不到那里 —— 写在那儿是死代码（v1.0.29 就是这么错的）。
+	///
+	/// 返回 true 表示这次确实做了「放弃后重置」；调用方据此决定还要不要弹
+	/// LoadingHintFor 的提示（本方法已经弹过一条更具体的了，再弹会把它盖掉）。
+	/// </summary>
+	private static bool RetryIfGaveUp(StatusRow row)
+	{
+		if (row == null)
+		{
+			return false;
+		}
+		int type = (int)row.Type;
+		if (!_loadAttempts.TryGetValue(type, out int failures) || failures < MaxAutoLoadAttempts)
+		{
+			return false;
+		}
+		// 清零重试计数，把这一行从 ✗ 拉回 …，然后重新发一次请求。
+		_loadAttempts.Remove(type);
+		_loadRequested.Remove(type);
+		_loadRequestTime.Remove(type);
+		RefreshRows();
+		ShowHintWarning("「" + GetDisplayName(type) + "」的数据没加载出来，已重新尝试，等一两秒看看");
+		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] manual reload requested for type " + type + " after " + failures + " auto attempts.");
+		return true;
 	}
 
 	/// <summary>
@@ -2077,9 +2110,13 @@ public class Main : MelonMod
 		}
 		if (row.Data == null)
 		{
+			// 同 ToggleRow：已放弃重试的行，按 A/D 也是一次手动重试。
+			bool retried = RetryIfGaveUp(row);
 			EnsureTypeLoaded(row.Type);
-			// 同 ToggleRow：这里以前是静默 return，按 A/D 会「毫无反应」。
-			ShowHintWarning(LoadingHintFor((int)row.Type));
+			if (!retried)
+			{
+				ShowHintWarning(LoadingHintFor((int)row.Type));
+			}
 			return;
 		}
 		int maxLevel = 1;
@@ -2144,8 +2181,15 @@ public class Main : MelonMod
 				// 超时之后先确认数据是不是其实已经到位了 —— 游戏那边可能已经加载完，
 				// 只是我们没收到通知。到了就直接放过，不算一次失败；否则才记失败。
 				// （旧写法不看数据，超时即 +1，慢一点的机器容易在 16 秒内把次数耗光。）
-				if (TryGetData(statusRow.Type) != null)
+				AbnormalData arrived = TryGetData(statusRow.Type);
+				if (arrived != null)
 				{
+					// 数据其实已经到位了：直接挂回这一行，别让它等到下一轮 RefreshRows。
+					// 只 continue 不赋值的话，_loadRequested 已经移除，下一帧会再发一次请求
+					// —— 白白多跑一趟，而且可能把已经到手的数据又判成「没到」。
+					statusRow.Data = arrived;
+					NameCache.Remove(type);
+					CacheRowName(statusRow);
 					continue;
 				}
 				_loadAttempts.TryGetValue(type, out var timedOut);

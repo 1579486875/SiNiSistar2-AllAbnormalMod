@@ -574,9 +574,29 @@ function Install-Into($gameDir) {
     $ver = Get-GameVersion $gameDir
     if ($ver -ne "?") {
         Write-Host "  游戏版本: $ver" -ForegroundColor Cyan
-        $vnum = $ver -replace "[^0-9.]", ""
+        # 只取 build_info 里 '-' 前面的版本段。
+        # 整串直接过滤非数字会把 build hash 一起吃进来：
+        # v1.3.1-2b770f7 -> 1.3.127707（把 2b770f7 的数字当成了第四段）。
+        # 碰巧不影响和 1.2.0 的比较结果，但语义是错的，将来加版本判断会踩坑。
+        $vnum = ($ver -split '-')[0] -replace "[^0-9.]", ""
         if ([string]::IsNullOrEmpty($vnum)) { $vnum = "1.0" }
-        try { if ([version]$vnum -lt [version]"1.2.0") { Write-Host "  [注意] 游戏版本较旧，如异常请升级到 1.3.1" -ForegroundColor Yellow } } catch { }
+        try {
+            if ([version]$vnum -lt [version]"1.2.0") {
+                Write-Host "  [注意] 游戏版本较旧，如异常请升级到 1.3.1" -ForegroundColor Yellow
+            }
+            # 1.5 ~ 1.9 这个区间的编号有两个来源，光看数字分不出来：
+            #   1) 2023 年的「動作確認用ROM」v1.7.1 —— 开发中的测试版，
+            #      接口与正式版完全不同，本 Mod 在上面跑不起来；
+            #   2) 将来可能出现的正式版。
+            # 数字比较在这里帮倒忙：1.7.1 比 1.3.1「大」，所以上面那条
+            # 「版本较旧」永远不会命中，玩家装了用不了还不知道为什么。
+            # 不能断言（可能误伤未来正式版），只给提示让玩家自己确认。
+            if ($vnum -match '^1\.[5-9]\.') {
+                Write-Host "  [注意] 游戏版本是 v$ver，这个编号比较特殊" -ForegroundColor Yellow
+                Write-Host "         如果它是 2023 年的「動作確認用ROM」（开发测试版），本 Mod 无法在上面运行；" -ForegroundColor Yellow
+                Write-Host "         正式版从 v1.0.1 重新编号，目前最新为 v1.3.1。" -ForegroundColor DarkGray
+            }
+        } catch { }
     }
     if (-not $isUpdate) {
         Write-Host "  Mod 状态: 没装过，将全新安装 v$newVer" -ForegroundColor Green

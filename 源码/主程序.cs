@@ -137,6 +137,22 @@ public class Main : MelonMod
 
 	private const int MaxAutoLoadAttempts = 8;
 
+	// ===== 跨场景保留（v1.0.35 新增，玩家要求）=====
+	// 游戏切场景时会调 AbnormalList.OnBeforeChangeSceneReset() 清掉一部分状态，那是作者写死的机制。
+	// 这个开关让人为地把它保留下来。默认关，不动原行为。
+	// 开了之后仍然排除 RiskyStatuses 那 7 个（写进存档会崩/卡、或锁输入）——
+	// 「永久携带」那类状态等于「永久卡死」，比切场景消失严重得多。
+	private static bool _keepAcrossScene;
+
+	// 切场景前抓的快照：typeId -> level。只放「切之前确实挂着」的。
+	private static readonly System.Collections.Generic.Dictionary<int, int> _carrySnapshot = new System.Collections.Generic.Dictionary<int, int>();
+
+	// 上次抓快照的时刻，用来节流。
+	private static float _carrySnapshotAt;
+
+	// 快照间隔（秒）。1.5 秒够密，能抓住切场景前的状态；又不至于每帧扫 70 个类型。
+	private const float CarrySnapshotInterval = 1.5f;
+
 	private const float LoadWaitTimeout = 8f;
 
 	private const int MaxNameScanLevel = 20;
@@ -450,12 +466,163 @@ public class Main : MelonMod
 		try
 		{
 			ResetLoadCache();
+			// 注意顺序：ResetLoadCache 会清 _activeTypes 与加载缓存，但**不能**清 _carrySnapshot ——
+			// 那正是我们要拿来恢复的东西。所以恢复必须放在它后面。
+			if (_keepAcrossScene)
+			{
+				RestoreCarryOver();
+			}
 			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] scene loaded (" + sceneName + ") -> on-demand cache reset, " + Rows.Count + " rows will reload. [大赢经直插白皮赢道&汐蓝]");
 		}
 		catch (Exception ex)
 		{
 			MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] ResetLoadCache failed: " + ex.Message);
 		}
+	}
+
+	/// <summary>
+	/// 【v1.0.35】场景卸载前抓一次快照。
+	///
+	/// 为什么要这个：游戏在切场景时会主动清掉一部分异常状态（AbnormalList.OnBeforeChangeSceneReset）。
+	/// OnSceneWasLoaded 是「切完之后」才触发的，那时状态已经没了，抓不到。所以必须趁场景还在时先记下来。
+	///
+	/// 这里只是「再抓一次」当双保险 —— Tick 里每 1.5 秒也会抓，正常情况快照已经有了。
+	/// 场景卸载这个时机游戏对象可能已经开始失效，所以整段包 try/catch，抓不到就沿用上一次的。
+	/// </summary>
+	public override void OnSceneWasUnloaded(int buildIndex, string sceneName)
+	{
+		if (!_keepAcrossScene)
+		{
+			return;
+		}
+		try
+		{
+			SnapshotForCarryOver();
+			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] scene unloaded (" + sceneName + "), captured " + _carrySnapshot.Count + " statuses for carry-over.");
+		}
+		catch (Exception ex)
+		{
+			MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] snapshot on scene unload failed: " + ex.Message);
+		}
+	}
+
+	/// <summary>
+	/// 全量扫一遍 70 个类型，把当前挂着的（level &gt; 0）记进快照。
+	///
+	/// 跳过 RiskyStatuses：那 7 个里有 4 个写进存档会崩/卡、3 个会锁输入。
+	/// 「保留」它们等于「永久卡死」，比切场景消失严重得多。
+	/// </summary>
+	private static void SnapshotForCarryOver()
+	{
+		_carrySnapshot.Clear();
+		AbnormalList list = GetAbnormalList();
+		if (list == null)
+		{
+			return;
+		}
+		for (int i = 0; i < AllTypeValues.Length; i++)
+		{
+			int type = AllTypeValues[i];
+			if (RiskyStatuses.ContainsKey(type))
+			{
+				continue;
+			}
+			int level = 0;
+			try
+			{
+				level = list.GetAbnormalLevel((AbnormalType)type);
+			}
+			catch
+			{
+				level = 0;
+			}
+			if (level > 0)
+			{
+				_carrySnapshot[type] = level;
+			}
+		}
+	}
+
+	/// <summary>
+	/// 切场景之后把快照里的状态按原等级重新挂上。
+	///
+	/// 已经挂着的（level &gt; 0）跳过 —— 有些状态游戏自己会保留，重复 Add 没有意义。
+	/// 每个都单独 try/catch：一个失败不能影响其它状态恢复。
+	/// </summary>
+	private static void RestoreCarryOver()
+	{
+		if (_carrySnapshot.Count == 0)
+		{
+			// 没东西可恢复也要留一行 —— 否则玩家报告「开了没效果」时，我们分不清
+			// 是「恢复逻辑没被调用」还是「本来就没有状态可带」。
+			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over: nothing to restore.");
+			return;
+		}
+		AbnormalList list = GetAbnormalList();
+		if (list == null)
+		{
+			MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over skipped: AbnormalList unavailable.");
+			return;
+		}
+		int restored = 0;
+		int skipped = 0;
+		int failed = 0;
+		foreach (System.Collections.Generic.KeyValuePair<int, int> kv in _carrySnapshot)
+		{
+			int type = kv.Key;
+			int level = kv.Value;
+			// 快照建立时已排除危险状态，这里再挡一次 —— 防的是将来有人改坏 SnapshotForCarryOver。
+			if (RiskyStatuses.ContainsKey(type))
+			{
+				continue;
+			}
+			try
+			{
+				if (list.GetAbnormalLevel((AbnormalType)type) > 0)
+				{
+					skipped++;
+					continue;
+				}
+				list.AddAbnormal((AbnormalType)type, level);
+				restored++;
+			}
+			catch (Exception ex)
+			{
+				failed++;
+				MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over failed for type " + type + " (Lv" + level + "): " + ex.Message);
+			}
+		}
+		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over: restored " + restored + ", already present " + skipped + ", failed " + failed + ".");
+	}
+
+	/// <summary>
+	/// 切换「跨场景保留」开关（面板里按 F8）。
+	///
+	/// 开的时候立刻抓一次快照，并且用红色提示玩家风险 —— 死亡类状态虽然被排除了，
+	/// 但有些状态挂着会影响剧情推进，这个我们兜不住，得让玩家知道。
+	/// </summary>
+	internal static void ToggleCarryOver()
+	{
+		_keepAcrossScene = !_keepAcrossScene;
+		if (_keepAcrossScene)
+		{
+			_carrySnapshotAt = Time.unscaledTime;
+			SnapshotForCarryOver();
+			ShowHintWarning("跨场景保留已开启，当前挂着 " + _carrySnapshot.Count + " 个状态会被带到下个场景（危险状态已自动排除）", armed: true);
+		}
+		else
+		{
+			_carrySnapshot.Clear();
+			ShowHintWarning("跨场景保留已关闭，切场景时状态恢复为游戏原本的行为");
+		}
+		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] keep-across-scene = " + _keepAcrossScene + " (snapshot " + _carrySnapshot.Count + ").");
+		RefreshActiveCount(force: true);
+	}
+
+	/// <summary>给顶部「已挂:N」那一行用的开关状态文字。</summary>
+	private static string CarryOverLabel()
+	{
+		return _keepAcrossScene ? "保留:开" : "保留:关";
 	}
 
 	/// <summary>重置按需加载状态、清空行的视觉缓存，并把 UI 标记为需要重建行。</summary>
@@ -814,15 +981,29 @@ public class Main : MelonMod
 			// 否则关掉面板隔一阵再打开，那个状态名字还是红的，点一下就直接开了。
 			_pendingConfirmType = 0;
 		}
+		// 跨场景保留：开着的时候每 1.5 秒全量扫一次，这样切场景前手里一定有最新快照。
+		// 关闭时不跑，零开销。
+		if (_keepAcrossScene && Time.unscaledTime - _carrySnapshotAt > CarrySnapshotInterval)
+		{
+			_carrySnapshotAt = Time.unscaledTime;
+			try
+			{
+				SnapshotForCarryOver();
+			}
+			catch (Exception ex)
+			{
+				ReportHotPathException("SnapshotForCarryOver", ex);
+			}
+		}
 		try
-{
-	StepLazyLoad();
-}
-catch (Exception ex)
-{
-	// 【v1.0.31 修复】同 StepPendingRows：不再空吞。
-	ReportHotPathException("StepLazyLoad", ex);
-}
+		{
+			StepLazyLoad();
+		}
+		catch (Exception ex)
+		{
+			// 【v1.0.31 修复】同 StepPendingRows：不再空吞。
+			ReportHotPathException("StepLazyLoad", ex);
+		}
 		// 面板开着时定期检查「当前挂着的高危状态」，作为第二道提醒。
 		try
 		{
@@ -1447,7 +1628,7 @@ catch (Exception ex)
 			// 里的 new StackTrace(3, true)（要解析文件名与行号），再加 native 写盘。
 			// 而本方法会被 IsLastActiveStatus(force: true) 调用 —— 每关一个状态就打一行。
 			// 面板上已经有「已挂:N」了，这里不需要额外留痕。
-			UI.ActiveCountText.text = "已挂:" + count;
+			UI.ActiveCountText.text = "已挂:" + count + "  ｜ " + CarryOverLabel();
 		}
 		catch
 		{

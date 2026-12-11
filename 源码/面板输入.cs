@@ -286,6 +286,12 @@ public class PanelInput : MonoBehaviour
 			Main.ClosePanelByUser();
 			return;
 		}
+		// 【v1.0.35】F8 切换「跨场景保留」。
+		// 选 F8 是因为游戏自己不用它，也不和面板已有的键（Home/Delete/W/S/A/D/PageUp/PageDown/End）冲突。
+		if (keyboard.f8Key.wasPressedThisFrame)
+		{
+			Main.ToggleCarryOver();
+		}
 		bool pageDownPressed = keyboard.pageDownKey.wasPressedThisFrame;
 		bool pageUpPressed = keyboard.pageUpKey.wasPressedThisFrame;
 		if (pageDownPressed || pageUpPressed || keyboard.endKey.wasPressedThisFrame)

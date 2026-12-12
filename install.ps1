@@ -378,6 +378,46 @@ function Get-AllCandidates {
 
 # ------------------------------------------------------------------ 安装
 
+# 检测 .NET 运行时：MelonLoader 0.7.x 是 net6.0 编译的，必须有 6.0 或更高版本。
+# 系统自带的 .NET Framework 4.x 不算 —— 那是两套东西，玩家最容易在这儿卡住。
+#
+# 判据分两路，任一命中即视为可用：
+#   ① dotnet --list-runtimes 输出里出现 Microsoft.NETCore.App / WindowsDesktop.App 且主版本 >= 6
+#   ② 注册表卸载项里有「.NET Runtime」/「Windows Desktop Runtime」且主版本 >= 6
+#
+# 注意：不要求必须是 6.0.x。.NET 有 roll-forward，装了 8.0 / 9.0 也能跑 net6.0 的程序。
+function Test-DotNetRuntime {
+    $majors = New-Object System.Collections.ArrayList
+
+    # ① dotnet --list-runtimes
+    try {
+        $lines = & dotnet --list-runtimes 2>$null
+        foreach ($ln in $lines) {
+            if ($ln -match 'Microsoft\.(NETCore|WindowsDesktop)\.App\s+(\d+)\.') {
+                [void]$majors.Add([int]$Matches[2])
+            }
+        }
+    } catch { }
+
+    # ② 注册表兜底（dotnet 命令不在 PATH 时）
+    if ($majors.Count -eq 0) {
+        try {
+            $keys = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue
+            foreach ($k in $keys) {
+                $dn = $k.DisplayName
+                if ($null -eq $dn) { continue }
+                if ($dn -match '(Windows Desktop Runtime|Microsoft \.NET Runtime|Microsoft ASP\.NET Core Runtime).*?(\d+)\.') {
+                    [void]$majors.Add([int]$Matches[2])
+                }
+            }
+        } catch { }
+    }
+
+    $max = 0
+    foreach ($m in $majors) { if ($m -gt $max) { $max = $m } }
+    return @{ Ok = ($max -ge 6); MaxMajor = $max }
+}
+
 function Get-GameVersion($dir) {
     $bf = Join-Path $dir "build_info.txt"
     if (Test-Path $bf) { try { return (Get-Content $bf -Raw).Trim() } catch { return "?" } }
@@ -504,6 +544,35 @@ function Install-Into($gameDir) {
             Write-Host "==========================================================" -ForegroundColor Red
             Write-Host ""
             return
+        }
+
+        # ③ .NET 运行时：这是 MelonLoader 起不来的头号原因，而且症状是
+        #    「Fatal error - Failed to load il2cpp」，玩家根本看不出是缺运行时。
+        #    只提示、不阻止安装 —— 检测可能有盲区（精简版系统 / 绿色版运行时），
+        #    因为检测不到就拒绝装，反而会把能跑的人挡在外面。
+        $dn = Test-DotNetRuntime
+        if (-not $dn.Ok) {
+            Write-Host ""
+            Write-Host "==========================================================" -ForegroundColor Yellow
+            Write-Host "  【注意】没检测到 .NET 6 或更高版本的运行时" -ForegroundColor Yellow
+            Write-Host ""
+            if ($dn.MaxMajor -gt 0) {
+                Write-Host "  检测到的最高主版本：$($dn.MaxMajor)（需要 6 或更高）" -ForegroundColor DarkGray
+            } else {
+                Write-Host "  这台机器上没找到任何 .NET 运行时。" -ForegroundColor DarkGray
+            }
+            Write-Host ""
+            Write-Host "  MelonLoader 需要它才能启动。系统自带的 .NET Framework 4.x 不算，" -ForegroundColor Yellow
+            Write-Host "  那是另外一套东西 —— 缺了它游戏启动时会弹：" -ForegroundColor Yellow
+            Write-Host "      Fatal error - Failed to load il2cpp" -ForegroundColor DarkGray
+            Write-Host ""
+            Write-Host "  下载（选 x64 的 Desktop Runtime）：" -ForegroundColor White
+            Write-Host "      https://dotnet.microsoft.com/download/dotnet/6.0" -ForegroundColor Cyan
+            Write-Host ""
+            Write-Host "  装完不用重装本 Mod，直接启动游戏即可。" -ForegroundColor DarkGray
+            Write-Host "  如果游戏本来就能跑，忽略这条继续装就行。" -ForegroundColor DarkGray
+            Write-Host "==========================================================" -ForegroundColor Yellow
+            Write-Host ""
         }
 
         # ② 游戏在 Program Files 下：普通权限写不进去（Steam 默认库就在这儿）

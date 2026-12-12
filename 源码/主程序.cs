@@ -486,6 +486,11 @@ public class Main : MelonMod
 			// 那正是我们要拿来恢复的东西。所以恢复必须放在它后面。
 			if (_keepAcrossScene)
 			{
+				// 每次切场景都是新的一轮，重试计数必须归零。
+				// 不归零的后果：上一次切场景重试 40 次放弃后，计数停在 40；
+				// 这一次如果 API 又没就绪，Tick 第一轮就会判定 >= 40 直接放弃，
+				// 等于「只有第一次切场景会重试」。
+				_carryRetryCount = 0;
 				RestoreCarryOver();
 			}
 			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] scene loaded (" + sceneName + ") -> on-demand cache reset, " + Rows.Count + " rows will reload. [大赢经直插白皮赢道&汐蓝]");

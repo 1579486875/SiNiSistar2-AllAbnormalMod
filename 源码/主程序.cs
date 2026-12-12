@@ -153,6 +153,22 @@ public class Main : MelonMod
 	// 快照间隔（秒）。1.5 秒够密，能抓住切场景前的状态；又不至于每帧扫 70 个类型。
 	private const float CarrySnapshotInterval = 1.5f;
 
+	// 切场景后「还没恢复成功」的标记。
+	// 为什么需要它：OnSceneWasLoaded 触发的那一刻 ManagerList.PlayerStatus 往往还是 null
+	// （实测 scene loaded 与 API 就绪差约 70 毫秒），GetAbnormalList() 会返回 null。
+	// 没有这个标记的话，一次拿不到就永久放弃 —— 玩家开了 F8 也带不过去。
+	private static bool _carryPending;
+
+	// 上次尝试恢复的时刻，用来节流（0.5 秒试一次，不每帧打 native 调用）。
+	private static float _carryRetryAt;
+
+	// 恢复重试次数上限。正常情况下 1~2 次就成，留 40 次足够；
+	// 兜的是「API 永远不就绪」这种异常场景，避免无限重试。
+	private const int CarryRestoreMaxRetries = 40;
+
+	// 已经重试过几次。
+	private static int _carryRetryCount;
+
 	private const float LoadWaitTimeout = 8f;
 
 	private const int MaxNameScanLevel = 20;
@@ -556,14 +572,22 @@ public class Main : MelonMod
 			// 没东西可恢复也要留一行 —— 否则玩家报告「开了没效果」时，我们分不清
 			// 是「恢复逻辑没被调用」还是「本来就没有状态可带」。
 			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over: nothing to restore.");
+			_carryPending = false;
+			_carryRetryCount = 0;
 			return;
 		}
 		AbnormalList list = GetAbnormalList();
 		if (list == null)
 		{
-			MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over skipped: AbnormalList unavailable.");
+			// 场景刚加载时管理器常常还没就绪（实测差约 70ms）。不能就此放弃，
+			// 标成 pending 让 Tick 隔 0.5 秒再试，最多 CarryRestoreMaxRetries 次。
+			_carryPending = true;
+			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over deferred: manager not ready yet, will retry.");
 			return;
 		}
+		// 走到这里说明成功了，清掉 pending 与重试计数。
+		_carryPending = false;
+		_carryRetryCount = 0;
 		int restored = 0;
 		int skipped = 0;
 		int failed = 0;
@@ -613,6 +637,8 @@ public class Main : MelonMod
 		else
 		{
 			_carrySnapshot.Clear();
+			_carryPending = false;
+			_carryRetryCount = 0;
 			ShowHintWarning("跨场景保留已关闭，切场景时状态恢复为游戏原本的行为");
 		}
 		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] keep-across-scene = " + _keepAcrossScene + " (snapshot " + _carrySnapshot.Count + ").");
@@ -980,6 +1006,29 @@ public class Main : MelonMod
 			// 面板刚打开：上一次留下的「待二次确认」作废。
 			// 否则关掉面板隔一阵再打开，那个状态名字还是红的，点一下就直接开了。
 			_pendingConfirmType = 0;
+		}
+		// 跨场景保留：切场景后如果恢复没成功（管理器还没就绪），隔 0.5 秒重试。
+		// 这段必须放在快照那段前面 —— 否则刚切完场景就先把快照扫掉了，等于白恢复。
+		if (_carryPending && _keepAcrossScene)
+		{
+			if (_carryRetryCount >= CarryRestoreMaxRetries)
+			{
+				_carryPending = false;
+				MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over gave up after " + _carryRetryCount + " retries.");
+			}
+			else if (Time.unscaledTime - _carryRetryAt > 0.5f)
+			{
+				_carryRetryAt = Time.unscaledTime;
+				_carryRetryCount++;
+				try
+				{
+					RestoreCarryOver();
+				}
+				catch (Exception ex)
+				{
+					ReportHotPathException("RestoreCarryOver", ex);
+				}
+			}
 		}
 		// 跨场景保留：开着的时候每 1.5 秒全量扫一次，这样切场景前手里一定有最新快照。
 		// 关闭时不跑，零开销。

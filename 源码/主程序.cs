@@ -1201,6 +1201,10 @@ public class Main : MelonMod
 			UI = builtUi;
 			// 置为 -1 以强制下一次刷新计数文本。
 			_lastActiveCount = -1;
+			// 【v1.0.43】面板刚建出来时，PanelBuilder.Build 会把 CurrentHint 重置成
+			// HintDefault / HintCompact（BaseHint 也跟着重置），开关状态后缀「【保留:开】」
+			// 就丢了。这里补一次，保证「开着保留 + 中途改分辨率」时提示栏还是对的。
+			RefreshCarryHint();
 			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Mod panel ready.");
 			return true;
 		}

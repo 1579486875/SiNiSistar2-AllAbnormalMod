@@ -546,7 +546,7 @@ function Install-Into($gameDir) {
             return
         }
 
-        # ③ .NET 运行时：这是 MelonLoader 起不来的头号原因，而且症状是
+        # ② .NET 运行时：这是 MelonLoader 起不来的头号原因，而且症状是
         #    「Fatal error - Failed to load il2cpp」，玩家根本看不出是缺运行时。
         #    只提示、不阻止安装 —— 检测可能有盲区（精简版系统 / 绿色版运行时），
         #    因为检测不到就拒绝装，反而会把能跑的人挡在外面。
@@ -575,7 +575,7 @@ function Install-Into($gameDir) {
             Write-Host ""
         }
 
-        # ② 游戏在 Program Files 下：普通权限写不进去（Steam 默认库就在这儿）
+        # ③ 游戏在 Program Files 下：普通权限写不进去（Steam 默认库就在这儿）
         if ($gameDir -match '^[A-Za-z]:\\Program Files( \(x86\))?\\') {
             $isAdmin = $false
             try {

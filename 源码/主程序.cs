@@ -645,11 +645,6 @@ public class Main : MelonMod
 		RefreshActiveCount(force: true);
 	}
 
-	/// <summary>给顶部「已挂:N」那一行用的开关状态文字。</summary>
-	private static string CarryOverLabel()
-	{
-		return _keepAcrossScene ? "保留:开" : "保留:关";
-	}
 
 	/// <summary>重置按需加载状态、清空行的视觉缓存，并把 UI 标记为需要重建行。</summary>
 	private static void ResetLoadCache()
@@ -1677,7 +1672,7 @@ public class Main : MelonMod
 			// 里的 new StackTrace(3, true)（要解析文件名与行号），再加 native 写盘。
 			// 而本方法会被 IsLastActiveStatus(force: true) 调用 —— 每关一个状态就打一行。
 			// 面板上已经有「已挂:N」了，这里不需要额外留痕。
-			UI.ActiveCountText.text = "已挂:" + count + "  ｜ " + CarryOverLabel();
+			UI.ActiveCountText.text = "已挂:" + count;
 		}
 		catch
 		{

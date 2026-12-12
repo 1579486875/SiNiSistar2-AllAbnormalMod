@@ -581,6 +581,10 @@ public static class PanelBuilder
 			ui.ScrollInfo.text = "0/0";
 		}
 		// 「已挂:N」紧挨页码左侧：104 = 右边距 12 + 页码宽 84 + 间距 8
+		// 只放「已挂:N」。曾经想在这里加「｜ 保留:关」，但字号 17 时那串有 ~158px，
+		// 而容器只有 96px，会溢出往左飘；加到 180px 又会在紧凑布局（panelW 420）下
+		// 和标题撞上（标题右缘 ~179px，加宽后左缘 136px）。
+		// 保留状态的反馈改由「按 F8 时弹的那条提示」承担，这里维持原样最稳。
 		ui.ActiveCountText = CreateText("ActiveCount", panelGo.transform, font, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(1f, 0.5f), new Vector2(-104f, -20f), new Vector2(96f, 24f), new Color(0.7f, 0.85f, 1f, 0.9f), TextAnchor.MiddleRight, fontSize);
 		if (ui.ActiveCountText != null)
 		{

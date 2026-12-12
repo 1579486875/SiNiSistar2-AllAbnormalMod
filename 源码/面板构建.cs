@@ -80,6 +80,13 @@ public static class PanelBuilder
 	/// </summary>
 	internal static string CurrentHint = HintDefault;
 
+	/// <summary>
+	/// 这套布局的原始提示文案（不带任何动态后缀）。
+	/// 跨场景保留开着的时候，CurrentHint 会在它后面追加「【保留:开】」；
+	/// 关掉时要能还原回去，所以必须留一份干净的底。
+	/// </summary>
+	internal static string BaseHint = HintDefault;
+
 	internal static readonly Color HintColor = new Color(1f, 1f, 1f, 0.62f);
 
 	internal static readonly Color HintWarnColor = new Color(1f, 0.58f, 0.45f, 1f);
@@ -599,6 +606,9 @@ public static class PanelBuilder
 			// 文案取自 PanelBuilder 顶部的两个常量 —— 同时记下这次用的是哪个，
 			// 好让 RestoreHint（在 Main 里）还原时不会把紧凑版又写成正常版。
 			CurrentHint = (compact ? HintCompact : HintDefault);
+			// 每建一次面板就刷新一次底稿 —— 紧凑 / 正常两种布局的文案不同，
+			// 换成新布局后 BaseHint 必须跟着换，否则开关状态会拼到旧文案上。
+			BaseHint = CurrentHint;
 			hintText.text = CurrentHint;
 		}
 		ui.HintText = hintText;

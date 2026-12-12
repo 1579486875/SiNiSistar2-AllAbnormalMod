@@ -535,12 +535,23 @@ public class Main : MelonMod
 	/// </summary>
 	private static void SnapshotForCarryOver()
 	{
-		_carrySnapshot.Clear();
+		// 【v1.0.41 关键修复】Clear 必须放到「拿到 list 之后」，不能放开头。
+		//
+		// 原来的写法是开头就 Clear，然后判 list；一旦 list 为 null 直接 return ——
+		// 快照已经被清空，等于把上一轮抓到的数据抹掉了。
+		//
+		// 这正好命中最要命的时机：OnSceneWasUnloaded 触发时场景正在卸载，
+		// ManagerList.PlayerStatus 通常已经是 null，于是「切场景前那一抓」
+		// 反而把 Tick 每 1.5 秒攒下的快照清成空的，恢复时自然 nothing to restore。
 		AbnormalList list = GetAbnormalList();
 		if (list == null)
 		{
+			// 拿不到就保持上一次的快照不动 —— 那才是切场景前最后一份有效数据。
+			// 打一行日志，便于玩家报告「带不过去」时判断是不是走了这条分支。
+			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] snapshot skipped (manager not ready), kept " + _carrySnapshot.Count + " entries.");
 			return;
 		}
+		_carrySnapshot.Clear();
 		for (int i = 0; i < AllTypeValues.Length; i++)
 		{
 			int type = AllTypeValues[i];
@@ -648,6 +659,33 @@ public class Main : MelonMod
 		}
 		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] keep-across-scene = " + _keepAcrossScene + " (snapshot " + _carrySnapshot.Count + ").");
 		RefreshActiveCount(force: true);
+		// 提示栏常驻显示开关状态。
+		// 为什么放这儿而不是顶部：顶部「已挂:N」那个框只有 96px，
+		// 塞不下「保留:开」，加宽又会在紧凑布局下撞标题（见 v1.0.38 的注释）。
+		// 提示栏宽 panelW-16，加 6 个字完全放得下，而且一直显眼。
+		RefreshCarryHint();
+	}
+
+	/// <summary>
+	/// 把「跨场景保留」的开关状态拼到提示栏末尾（开的时候才拼，关的时候还原底稿）。
+	///
+	/// 提示栏会被 ShowHintWarning 临时占用（6 秒后由 RestoreHint 还原），
+	/// RestoreHint 读的就是 CurrentHint —— 所以改这里等于改「还原之后长什么样」。
+	/// </summary>
+	private static void RefreshCarryHint()
+	{
+		try
+		{
+			PanelBuilder.CurrentHint = PanelBuilder.BaseHint + (_keepAcrossScene ? "　【保留:开】" : "");
+			if (UI != null && UI.HintText != null)
+			{
+				UI.HintText.text = PanelBuilder.CurrentHint;
+				UI.HintText.color = PanelBuilder.HintColor;
+			}
+		}
+		catch
+		{
+		}
 	}
 
 

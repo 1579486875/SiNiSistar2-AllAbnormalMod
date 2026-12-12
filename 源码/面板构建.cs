@@ -67,10 +67,10 @@ public static class PanelBuilder
 	/// 这是**唯一来源**：面板初次构建与「警告显示满 6 秒后还原」都用它。
 	/// 以前这两处各写了一份、内容还不一样，改一处就会漏另一处。
 	/// </summary>
-	internal const string HintDefault = "Home / Delete：开关面板\u3000Backspace：关闭\nW/S 选择\u3000A/D 调等级（+/-）\u3000左键/右键点击切换\u3000滚轮 / PageUp / PageDown 滚动\u3000End 跳末尾";
+	internal const string HintDefault = "Home/Delete 开关\u3000Backspace 关闭\u3000F8 跨场景保留\nW/S 选择\u3000A/D 调等级\u3000左键/右键切换\u3000滚轮/PageUp 滚动\u3000End 跳末尾";
 
 	/// <summary>提示栏默认文案（紧凑布局，面板矮、只放得下一行）：压掉次要说明，保留最常用的几个键。</summary>
-	internal const string HintCompact = "Home/Delete 开关\u3000W/S 选择\u3000A/D 调等级\u3000左键切换\u3000滚轮 / PageUp 滚动";
+	internal const string HintCompact = "Home/Delete 开关\u3000W/S/A/D 操作\u3000左键切换\u3000F8 保留";
 
 	/// <summary>
 	/// 当前这套面板该用的提示文案（建面板时按紧凑与否定好）。

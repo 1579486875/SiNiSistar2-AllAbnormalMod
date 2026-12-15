@@ -378,23 +378,30 @@ function Get-AllCandidates {
 
 # ------------------------------------------------------------------ 安装
 
-# 检测 .NET 运行时：MelonLoader 0.7.x 是 net6.0 编译的，必须有 6.0 或更高版本。
-# 系统自带的 .NET Framework 4.x 不算 —— 那是两套东西，玩家最容易在这儿卡住。
+# 检测 .NET 运行时：MelonLoader 0.7.x 是 net6.0 编译的，它的 runtimeconfig.json 写着
+#   "rollForward": "LatestMinor"  +  framework = Microsoft.NETCore.App 6.0.0
+# → 只认 6.x：只在 6.x 里向前滚，**不会**跨大版本用 7 / 8 / 9 / 10。
+#
+# ⚠ 2026-12-15 玩家实测教训：
+#   有玩家机器上装着 .NET 8（hostfxr 8.0.21），MelonLoader 仍报
+#   「Failed to initialize a .NET domain」，然后自动去下载 .NET 6（网络又卡住）。
+#   所以「主版本 >= 6」是错的判据 —— 必须是「存在 6.x」。
 #
 # 判据分两路，任一命中即视为可用：
-#   ① dotnet --list-runtimes 输出里出现 Microsoft.NETCore.App / WindowsDesktop.App 且主版本 >= 6
-#   ② 注册表卸载项里有「.NET Runtime」/「Windows Desktop Runtime」且主版本 >= 6
-#
-# 注意：不要求必须是 6.0.x。.NET 有 roll-forward，装了 8.0 / 9.0 也能跑 net6.0 的程序。
+#   ① dotnet --list-runtimes 输出里出现 Microsoft.NETCore.App / WindowsDesktop.App 且主版本 == 6
+#   ② 注册表卸载项里有「.NET Runtime」/「Windows Desktop Runtime」且主版本 == 6
 function Test-DotNetRuntime {
     $majors = New-Object System.Collections.ArrayList
+    $has6 = $false
 
     # ① dotnet --list-runtimes
     try {
         $lines = & dotnet --list-runtimes 2>$null
         foreach ($ln in $lines) {
             if ($ln -match 'Microsoft\.(NETCore|WindowsDesktop)\.App\s+(\d+)\.') {
-                [void]$majors.Add([int]$Matches[2])
+                $mj = [int]$Matches[2]
+                [void]$majors.Add($mj)
+                if ($mj -eq 6) { $has6 = $true }
             }
         }
     } catch { }
@@ -407,7 +414,9 @@ function Test-DotNetRuntime {
                 $dn = $k.DisplayName
                 if ($null -eq $dn) { continue }
                 if ($dn -match '(Windows Desktop Runtime|Microsoft \.NET Runtime|Microsoft ASP\.NET Core Runtime).*?(\d+)\.') {
-                    [void]$majors.Add([int]$Matches[2])
+                    $mj = [int]$Matches[2]
+                    [void]$majors.Add($mj)
+                    if ($mj -eq 6) { $has6 = $true }
                 }
             }
         } catch { }
@@ -415,7 +424,7 @@ function Test-DotNetRuntime {
 
     $max = 0
     foreach ($m in $majors) { if ($m -gt $max) { $max = $m } }
-    return @{ Ok = ($max -ge 6); MaxMajor = $max }
+    return @{ Ok = $has6; MaxMajor = $max }
 }
 
 function Get-GameVersion($dir) {
@@ -526,7 +535,26 @@ function Test-NonAsciiPath([string]$dir) {
 function Install-Into($gameDir) {
     $srcRoot = Join-Path $PSScriptRoot "ModData"
 
-    # ---- 装之前先查两个会直接导致失败的环境问题，别等写一半才炸 ----
+    # ⓪ 安装包完整性：源目录缺 ModData 就没法往下走。
+    #    2026-12-15 玩家截图：解压不完整（只有 install.bat、没有 ModData），
+    #    但报错一路走到「写入 version.dll 失败 → 请确认游戏已关闭后重试」，方向完全错了。
+    $verProbe = Join-Path $srcRoot "version.dll"
+    if (-not (Test-Path -LiteralPath $verProbe)) {
+        Write-Host ""
+        Write-Host "==========================================================" -ForegroundColor Red
+        Write-Host "  【重要】安装包不完整 —— 找不到 ModData\version.dll" -ForegroundColor Red
+        Write-Host ""
+        Write-Host "  你现在运行的是 install.bat，但它旁边的 ModData 文件夹缺失或不完整。" -ForegroundColor Yellow
+        Write-Host "  ModData 里装着 MelonLoader 运行时（约 120 MB）。" -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "  请把下载的 zip 整个解压出来再运行，别只把 install.bat 单独拿出来。" -ForegroundColor White
+        Write-Host "  解压到纯英文路径更稳（例如 D:\SiNiSistar2-Mod）。" -ForegroundColor White
+        Write-Host "==========================================================" -ForegroundColor Red
+        Write-Host ""
+        return
+    }
+
+    # ---- 装之前先查几个会直接导致失败的环境问题，别等写一半才炸 ----
     if (-not $DryRun) {
         # ① 游戏开着：Mods\AllAbnormalMod.dll 和 MelonLoader 的 dll 都被锁，
         #    写到一半必然抛异常，留下「框架新、mod 旧」这类半更新状态。
@@ -554,10 +582,14 @@ function Install-Into($gameDir) {
         if (-not $dn.Ok) {
             Write-Host ""
             Write-Host "==========================================================" -ForegroundColor Yellow
-            Write-Host "  【注意】没检测到 .NET 6 或更高版本的运行时" -ForegroundColor Yellow
+            Write-Host "  【注意】没检测到 .NET 6 运行时" -ForegroundColor Yellow
             Write-Host ""
-            if ($dn.MaxMajor -gt 0) {
-                Write-Host "  检测到的最高主版本：$($dn.MaxMajor)（需要 6 或更高）" -ForegroundColor DarkGray
+            if ($dn.MaxMajor -gt 6) {
+                Write-Host "  检测到的是 .NET $($dn.MaxMajor)，但 MelonLoader 只认 6.x。" -ForegroundColor DarkGray
+                Write-Host "  它的 runtimeconfig 写死 rollForward: LatestMinor —— 只在 6.x 内向前滚，" -ForegroundColor DarkGray
+                Write-Host "  不会跨大版本用 8 / 9 / 10。光装 8.0 不够，得再装一个 .NET 6。" -ForegroundColor DarkGray
+            } elseif ($dn.MaxMajor -gt 0) {
+                Write-Host "  检测到的最高主版本：$($dn.MaxMajor)（需要 6）" -ForegroundColor DarkGray
             } else {
                 Write-Host "  这台机器上没找到任何 .NET 运行时。" -ForegroundColor DarkGray
             }
@@ -698,7 +730,7 @@ function Install-Into($gameDir) {
             Copy-Item -LiteralPath $verSrc -Destination $verDst -Force -ErrorAction Stop
         } catch {
             Write-Host "      写入 version.dll 失败：$($_.Exception.Message)" -ForegroundColor Red
-            Write-Host "      请确认游戏已关闭后重试。" -ForegroundColor Yellow
+            Write-Host "      可能是游戏还开着（文件被占用），或者没有管理员权限。" -ForegroundColor Yellow
             return
         }
     }
@@ -707,7 +739,7 @@ function Install-Into($gameDir) {
         Write-Host "      写入 $($r1.Copied) 个，跳过 $($r1.Skipped) 个已是最新的"
     } catch {
         Write-Host "      同步 MelonLoader 失败：$($_.Exception.Message)" -ForegroundColor Red
-        Write-Host "      请确认游戏已关闭后重试。" -ForegroundColor Yellow
+        Write-Host "      可能是游戏还开着（文件被占用），或者没有管理员权限。" -ForegroundColor Yellow
         return
     }
     Write-Host "[2/4] 安装 Mod 插件..."

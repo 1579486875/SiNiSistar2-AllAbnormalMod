@@ -96,6 +96,12 @@
 **首次启动不需要联网**：安装包已内置 MelonLoader 需要的全部 IL2CPP 依赖
 （Cpp2IL、Unity 依赖、以及生成好的程序集），国内网络同样能直接装好开玩。
 
+**⚠️ 但你的机器上需要有 .NET 6 运行时。** MelonLoader 是 net6.0 编译的，它的
+runtimeconfig 写死 `rollForward: LatestMinor` —— 只认 .NET 6.x，**装 8.0 / 9.0 / 10.0 都不行**。
+没装的话游戏会卡在「Downloading the .NET Runtime Installer...」很久（先试 aka.ms 会超时，
+再试 GitHub 慢到几乎下不动）。安装器会先提示；照着下面的地址下一个就行：
+<https://dotnet.microsoft.com/download/dotnet/6.0>（选 x64 的 .NET Desktop Runtime）。
+
 ### 手动安装（不放心自动安装时）
 
 把 `ModData\` 里的内容对应复制到游戏目录：
@@ -356,6 +362,12 @@ install.ps1    真正干活的脚本
 
 ### 首次启动卡在下载 / 连不上 GitHub？
 
+**先看它在下什么。** 如果日志里有 `Downloading the .NET Runtime Installer` 或
+`Downloading the Portable .NET Runtime` —— 那是你机器上缺 .NET 6 运行时，不是 IL2CPP 的事。
+装一个 .NET 6 就好：<https://dotnet.microsoft.com/download/dotnet/6.0>（x64，.NET Desktop Runtime）。
+注意要 **6.0**：装 8.0 / 9.0 都不行（MelonLoader 的 runtimeconfig 写死 `rollForward: LatestMinor`，
+只在 6.x 内向前滚）。
+
 本包已经把 MelonLoader 需要的 IL2CPP 依赖全部放在 `ModData` 里了（Cpp2IL、Unity 依赖、已生成好的程序集），
 正常安装的话首次启动完全不需要联网。
 
@@ -504,6 +516,8 @@ MelonLoader 控制台与场景层级里。四段碎片常量是额外的一层�
 只要漏掉一处，日志或界面上就会露出来。
 
 ## 更新记录
+
+> 这里只保留到 v1.0.25。**v1.0.26 及之后的逐版说明在仓库根目录的 `更新公告.txt`**（更详细，每版一节）。
 
 ### v1.0.25
 

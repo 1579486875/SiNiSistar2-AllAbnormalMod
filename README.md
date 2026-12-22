@@ -1,6 +1,8 @@
 # SiNiSistar 2「全异常状态设定」Mod
 
 > **📦 下载**：[最新版本（Release）](https://github.com/1579486875/SiNiSistar2-AllAbnormalMod/releases/latest) —— 解压后运行 `install.bat`，安装器会自动查找游戏目录。
+>
+> **⚠️ 本包不含游戏本体** —— 需要自己从 Steam 拥有并安装《SiNiSistar 2》（当前 v1.3.1，约 2.7 GB）。压缩包约 42 MB，只有 Mod 本体 + MelonLoader 运行时 + 简体中文语言包。
 
 给《SiNiSistar 2》做的运行时 Mod：把游戏里全部异常状态（70 项）做成一个**可自由开关、可自由调等级**的悬浮面板。
 不修改游戏任何文件，全部通过游戏公开接口调用。
@@ -132,6 +134,17 @@ runtimeconfig 写死 `rollForward: LatestMinor` —— 只认 .NET 6.x，**装 8
 > 这也解释了为什么「开着图鉴的时候所有状态都能用」—— 图鉴会把全部数据一次性加载进来，
 > 我们按需加载没跟上的那些，开一次图鉴就都补齐了。
 ## 常见问题
+
+### 为什么我的游戏目录里没有 Mods 文件夹？
+
+原版游戏本来就没有 —— `Mods` 是装 Mod 时才创建的。解压发布包、双击 `install.bat` 后，
+安装器会自动在游戏目录下建 `Mods\` 并把 `AllAbnormalMod.dll` 放进去
+（同时装 MelonLoader 与 version.dll）。装完再看就有了。
+
+### 这个包自带游戏本体吗？
+
+不带。发布包里只有 Mod 本体、MelonLoader 运行时（含 IL2CPP 离线依赖）和简体中文语言包，
+整个压缩包约 42 MB。游戏本体（约 2.7 GB）需要自己在 Steam 购买并安装《SiNiSistar 2》。
 
 ### 包里那个修改器是你们做的吗？
 

@@ -399,7 +399,9 @@ MelonLoader\Il2CppAssemblies\
 
 ### 打开面板没反应 / 没看到面板？
 
-看 `游戏目录\MelonLoader\Latest.log`，搜索 `AllAbnormalMod`：
+**面板是游戏内的悬浮窗，没有桌面图标、也没有可以双击的程序。** 要先启动游戏，进游戏后按 `Home` 或 `Delete`（两个键都可以；笔记本的 Home 可能要按 `Fn+Home`）。
+
+还是没有的话看 `游戏目录\MelonLoader\Latest.log`，搜索 `AllAbnormalMod`：
 
 | 日志里看到 | 说明 |
 | --- | --- |

@@ -783,10 +783,17 @@ function Install-Into($gameDir) {
         Write-Host "安装完成！" -ForegroundColor Green
     }
     Write-Host "  (AllAbnormalMod by 大赢经直插白皮赢道&汐蓝)" -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "  ==========================================================" -ForegroundColor Cyan
+    Write-Host "   >> 面板在游戏里面：没有桌面图标，也没有快捷方式 <<" -ForegroundColor Yellow
+    Write-Host "   >> 启动游戏后，在游戏里按 Home 或 Delete 就会弹出来 <<" -ForegroundColor Yellow
+    Write-Host "      （笔记本的 Home 可能要按 Fn+Home）" -ForegroundColor DarkGray
+    Write-Host "  ==========================================================" -ForegroundColor Cyan
+    Write-Host ""
     Write-Host "  1) 从 Steam（或你的游戏启动器）正常启动游戏"
     Write-Host "     （安装包已内置 IL2CPP 离线依赖，首次启动不需要从 GitHub 下载任何东西）"
     Write-Host "  2) 游戏内：设置 - 语言 - 简体中文"
-    Write-Host "  3) 游戏中任意界面按 Home 或 Delete 打开 Mod 面板（图鉴里也会自动出现，无需通关解锁）"
+    Write-Host "  3) 游戏中任意界面按 Home 或 Delete 打开 Mod 面板（它在游戏里，不是桌面图标；图鉴里也会自动出现，无需通关解锁）"
     Write-Host "     W/S 选择   A/D 调等级   鼠标左键/右键点行切换   Home 或 Delete 再按一下关闭面板"
     Write-Host "     面板顶部或边框按住左键可以拖动面板"
     Write-Host "  4) （可选）想让游戏更流畅、不显示黑色控制台窗口："

@@ -52,6 +52,7 @@ public static class PanelBuilder
 	public static bool WasBuiltForDifferentScreen()
 	{
 		return BuiltScreenW > 0 && BuiltScreenH > 0
+			&& Screen.width > 0 && Screen.height > 0
 			&& (BuiltScreenW != Screen.width || BuiltScreenH != Screen.height);
 	}
 
@@ -738,6 +739,11 @@ public static class PanelBuilder
 			if (panelInput != null)
 			{
 				panelInput.Init(ui, canvas);
+				ui.Input = panelInput;
+				if (!HasPendingRows && Main.Rows.Count > 0)
+				{
+					panelInput.SyncSelection(0, true);
+				}
 			}
 		}
 		catch (Exception ex)
@@ -867,10 +873,22 @@ public static class PanelBuilder
 	/// </summary>
 	private static void FinalizeRows(GameObjectsRef ui)
 	{
-		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Status rows created: " + Main.Rows.Count);
+		int count = Main.Rows.Count;
+		ui.ContentTotal = count;
+		if (ui.Content != null)
+		{
+			float rowStep = ui.RowH + ui.RowSpacing;
+			ui.Content.offsetMin = new Vector2(0f, 0f - (float)count * rowStep);
+			ui.Content.offsetMax = new Vector2(0f, 0f);
+		}
+		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Status rows created: " + count);
 		ui.ScrollY = 0f;
 		ui.ApplyScroll();
 		Main.SetSelected(0);
+		if (ui.Input != null)
+		{
+			ui.Input.SyncSelection(0, count > 0);
+		}
 	}
 
 	/// <summary>
@@ -884,7 +902,8 @@ public static class PanelBuilder
 		{
 			float rowH = ui.RowH;
 			float rowStep = rowH + ui.RowSpacing;
-			float rowTop = (float)index * rowStep;
+			int visualIndex = Main.Rows.Count;
+			float rowTop = (float)visualIndex * rowStep;
 			RectTransform rowRt = NewRect("Row_" + index, content);
 			if (rowRt == null)
 			{

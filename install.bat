@@ -1,15 +1,54 @@
 @echo off
-chcp 65001 >nul
 title SiNiSistar 2 - AllAbnormalMod Installer
+
+set "PS_EXE="
+for %%I in (powershell.exe) do set "PS_EXE=%%~$PATH:I"
+if not defined PS_EXE if exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not defined PS_EXE goto :nopwsh
 
 if not exist "%~dp0install.ps1" goto :missing
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1"
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1"
+set "PS_EXIT=%errorlevel%"
+echo.
+if not "%PS_EXIT%"=="0" (
+    chcp 65001 >nul
+    echo ============================================================
+    echo   [提示] 安装未完成或途中遇到报错（退出码 %PS_EXIT%）
+    echo.
+    echo   如果窗口一启动就报控制台输出错误：
+    echo     请在文件夹空白处按住 Shift+右键，选「在终端中打开」
+    echo     或「在此处打开 PowerShell 窗口」，然后执行：
+    echo     powershell -NoProfile -ExecutionPolicy Bypass -File ".\install.ps1"
+    echo.
+    echo   也可以按 README.md 里的「手动安装」步骤直接复制文件。
+    echo ============================================================
+    echo.
+)
+pause
+exit /b %PS_EXIT%
+
+:nopwsh
+chcp 65001 >nul
+echo.
+echo ============================================================
+echo   【装不了】找不到 Windows PowerShell
+echo ============================================================
+echo.
+echo   安装器依赖系统自带的 powershell.exe，但未在系统目录或 PATH 中找到。
+echo   你可以直接按 README.md 里的「手动安装」步骤复制文件：
+echo.
+echo     ModData\version.dll 与 ModData\MelonLoader\ -> 游戏根目录
+echo     ModData\Mods\AllAbnormalMod.dll           -> 游戏目录\Mods\
+echo     ModData\Localize\ZH_CN\                  -> 游戏目录\Mod\Localize\ZH_CN\
+echo.
+echo ============================================================
 echo.
 pause
-exit /b 0
+exit /b 1
 
 :missing
+chcp 65001 >nul
 echo.
 echo ============================================================
 echo   【装不了】找不到 install.ps1

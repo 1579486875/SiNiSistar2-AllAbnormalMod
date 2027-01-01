@@ -253,6 +253,18 @@ public class Main : MelonMod
 
 	private static float _kbRetryTime;
 
+	private static int _lastLoggedKbId = int.MinValue;
+
+	private static bool _kbNullWarned;
+
+	private static string _lastOpenKeyErr;
+
+	private static float _lastOpenKeyErrTime;
+
+	private static bool _legacyInputUsable = true;
+
+	private static float _lastActiveSyncTime;
+
 	/// <summary>模组版本号（Major.Minor.Build），取自程序集版本；读取失败时返回 “?”。</summary>
 	internal static string ModVersion
 	{
@@ -388,7 +400,7 @@ public class Main : MelonMod
 		int type = (int)row.Type;
 		// 危险状态不做永久屏蔽：它们的定位是「能开，但得先看警告、再点第二下确认」。
 		// 写进 blocked.txt 等于剥夺玩家再试一次的机会，而且下次启动还会读回来。
-		if (RiskyStatuses.ContainsKey(type))
+		if (IsRiskyStatus(type))
 		{
 			MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] risky status " + type + " could not be set this time; kept clickable (not blocked).");
 			return;
@@ -470,6 +482,11 @@ public class Main : MelonMod
 			Rows.Clear();
 			NameCache.Clear();
 			UI = null;
+			_condCached = null;
+			_condGroupsOwner = null;
+			_condGroups.Clear();
+			_kbCache = null;
+			PanelBuilder.ClearPending();
 		}
 		catch
 		{
@@ -516,6 +533,11 @@ public class Main : MelonMod
 		{
 			return;
 		}
+		if (_carryPending)
+		{
+			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] snapshot on scene unload (" + sceneName + ") skipped: carry-over still pending, kept " + _carrySnapshot.Count + " entries.");
+			return;
+		}
 		try
 		{
 			SnapshotForCarryOver();
@@ -555,7 +577,7 @@ public class Main : MelonMod
 		for (int i = 0; i < AllTypeValues.Length; i++)
 		{
 			int type = AllTypeValues[i];
-			if (RiskyStatuses.ContainsKey(type))
+			if (IsRiskyStatus(type) || UnavailableTypes.Contains(type))
 			{
 				continue;
 			}
@@ -612,7 +634,7 @@ public class Main : MelonMod
 			int type = kv.Key;
 			int level = kv.Value;
 			// 快照建立时已排除危险状态，这里再挡一次 —— 防的是将来有人改坏 SnapshotForCarryOver。
-			if (RiskyStatuses.ContainsKey(type))
+			if (IsRiskyStatus(type) || UnavailableTypes.Contains(type))
 			{
 				continue;
 			}
@@ -623,13 +645,39 @@ public class Main : MelonMod
 					skipped++;
 					continue;
 				}
+				int opposite = OppositeProtection(type);
+				if (opposite != 0)
+				{
+					int oppLevel = list.GetAbnormalLevel((AbnormalType)opposite);
+					if (oppLevel > 0)
+					{
+						list.RemoveAbnormal((AbnormalType)opposite);
+						int oppLeft = list.GetAbnormalLevel((AbnormalType)opposite);
+						if (oppLeft != 0)
+						{
+							failed++;
+							MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over skipped protection type " + type + ": opposite type " + opposite + " remained at Lv" + oppLeft + ".");
+							continue;
+						}
+						_activeTypes.Remove(opposite);
+					}
+				}
 				list.AddAbnormal((AbnormalType)type, level);
+				_activeTypes.Add(type);
 				restored++;
 			}
 			catch (Exception ex)
 			{
 				failed++;
 				MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over failed for type " + type + " (Lv" + level + "): " + ex.Message);
+			}
+		}
+		if (restored > 0)
+		{
+			_activeSetDirty = true;
+			if (UI != null)
+			{
+				UI.RowsDirty = true;
 			}
 		}
 		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over: restored " + restored + ", already present " + skipped + ", failed " + failed + ".");
@@ -644,6 +692,8 @@ public class Main : MelonMod
 	internal static void ToggleCarryOver()
 	{
 		_keepAcrossScene = !_keepAcrossScene;
+		// 先更新提示栏还原底稿，再弹 6 秒临时提示 —— 避免同帧覆写掉刚弹出的反馈文案。
+		RefreshCarryHint();
 		if (_keepAcrossScene)
 		{
 			_carrySnapshotAt = Time.unscaledTime;
@@ -659,11 +709,6 @@ public class Main : MelonMod
 		}
 		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] keep-across-scene = " + _keepAcrossScene + " (snapshot " + _carrySnapshot.Count + ").");
 		RefreshActiveCount(force: true);
-		// 提示栏常驻显示开关状态。
-		// 为什么放这儿而不是顶部：顶部「已挂:N」那个框只有 96px，
-		// 塞不下「保留:开」，加宽又会在紧凑布局下撞标题（见 v1.0.38 的注释）。
-		// 提示栏宽 panelW-16，加 6 个字完全放得下，而且一直显眼。
-		RefreshCarryHint();
 	}
 
 	/// <summary>
@@ -671,13 +716,14 @@ public class Main : MelonMod
 	///
 	/// 提示栏会被 ShowHintWarning 临时占用（6 秒后由 RestoreHint 还原），
 	/// RestoreHint 读的就是 CurrentHint —— 所以改这里等于改「还原之后长什么样」。
+	/// 若当前仍在 6 秒提示期内，只更新底稿，不提前覆盖正在显示的警告。
 	/// </summary>
 	private static void RefreshCarryHint()
 	{
 		try
 		{
 			PanelBuilder.CurrentHint = PanelBuilder.BaseHint + (_keepAcrossScene ? "　【保留:开】" : "");
-			if (UI != null && UI.HintText != null)
+			if (UI != null && UI.HintText != null && (_hintWarnUntil <= 0f || Time.unscaledTime >= _hintWarnUntil))
 			{
 				UI.HintText.text = PanelBuilder.CurrentHint;
 				UI.HintText.color = PanelBuilder.HintColor;
@@ -685,6 +731,51 @@ public class Main : MelonMod
 		}
 		catch
 		{
+		}
+	}
+
+	/// <summary>
+	/// 推进跨场景保留的延迟恢复与周期快照；必须在面板显示判定之前执行，
+	/// 否则玩家按 F8 后关掉面板游玩时永远不会恢复或更新快照。
+	/// </summary>
+	private static void StepCarryOver()
+	{
+		if (!_keepAcrossScene)
+		{
+			return;
+		}
+		if (_carryPending)
+		{
+			if (_carryRetryCount >= CarryRestoreMaxRetries)
+			{
+				_carryPending = false;
+				MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over gave up after " + _carryRetryCount + " retries.");
+			}
+			else if (Time.unscaledTime - _carryRetryAt > 0.5f)
+			{
+				_carryRetryAt = Time.unscaledTime;
+				_carryRetryCount++;
+				try
+				{
+					RestoreCarryOver();
+				}
+				catch (Exception ex)
+				{
+					ReportHotPathException("RestoreCarryOver", ex);
+				}
+			}
+		}
+		if (!_carryPending && Time.unscaledTime - _carrySnapshotAt > CarrySnapshotInterval)
+		{
+			_carrySnapshotAt = Time.unscaledTime;
+			try
+			{
+				SnapshotForCarryOver();
+			}
+			catch (Exception ex)
+			{
+				ReportHotPathException("SnapshotForCarryOver", ex);
+			}
 		}
 	}
 
@@ -701,6 +792,9 @@ public class Main : MelonMod
 		// 换了场景就把「等待二次确认」也撤掉：跨场景还留着的话，
 		// 玩家回来随手一点就直接开启了，等于二次确认被绕过。
 		_pendingConfirmType = 0;
+		_condCached = null;
+		_condGroupsOwner = null;
+		_condGroups.Clear();
 		for (int i = 0; i < Rows.Count; i++)
 		{
 			StatusRow statusRow = Rows[i];
@@ -791,8 +885,13 @@ public class Main : MelonMod
 	{
 		PanelVisible = false;
 		_suppressAutoShow = true;
+		_pendingConfirmType = 0;
 		// 记录关闭帧，避免同一帧内又被 Home/Delete 立刻打开。
 		ClosedFrame = Time.frameCount;
+		if (UI != null)
+		{
+			UI.HideAuto();
+		}
 		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Panel closed by Home/Delete/Backspace.");
 	}
 
@@ -842,37 +941,78 @@ public class Main : MelonMod
 		}
 	}
 
-	/// <summary>取得并缓存当前键盘设备；设备失效时清空缓存，1 秒内不重复尝试获取。</summary>
-	private static Keyboard GetCachedKeyboard()
+	private static bool SafeIsAdded(InputDevice device)
 	{
-		if (_kbCache != null)
-		{
-			try
-			{
-				// 设备已销毁时 added 不可用，需要重新获取键盘对象。
-				if (_kbCache.added)
-				{
-					return _kbCache;
-				}
-			}
-			catch
-			{
-			}
-			_kbCache = null;
-		}
-		if (Time.unscaledTime < _kbRetryTime)
-		{
-			return null;
-		}
-		_kbRetryTime = Time.unscaledTime + 1f;
 		try
 		{
-			_kbCache = Keyboard.current;
+			return device != null && device.added;
 		}
 		catch
 		{
+			return false;
 		}
-		return _kbCache;
+	}
+
+	private static void ReportOpenKeyException(string where, Exception ex)
+	{
+		string key = where + "|" + ex.GetType().Name + "|" + ex.Message;
+		if (key != _lastOpenKeyErr || Time.unscaledTime - _lastOpenKeyErrTime > 15f)
+		{
+			_lastOpenKeyErr = key;
+			_lastOpenKeyErrTime = Time.unscaledTime;
+			MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] open-key check (" + where + ") failed: " + ex.GetType().Name + ": " + ex.Message);
+		}
+	}
+
+	/// <summary>实时读取 Keyboard.current 并确认设备在线，避免多键盘热切换后抱住旧设备；异常时冷却 1 秒重试。</summary>
+	private static Keyboard GetCachedKeyboard()
+	{
+		if (Time.unscaledTime < _kbRetryTime)
+		{
+			return SafeIsAdded(_kbCache) ? _kbCache : null;
+		}
+		try
+		{
+			Keyboard current = Keyboard.current;
+			if (SafeIsAdded(current))
+			{
+				_kbCache = current;
+				_kbNullWarned = false;
+				int devId = 0;
+				string devName = "Keyboard";
+				try
+				{
+					devId = current.deviceId;
+					if (!string.IsNullOrEmpty(current.displayName))
+					{
+						devName = current.displayName;
+					}
+				}
+				catch
+				{
+				}
+				if (devId != _lastLoggedKbId)
+				{
+					_lastLoggedKbId = devId;
+					MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Keyboard active: " + devName + " (id=" + devId + ", added=True)");
+				}
+				return current;
+			}
+			_kbCache = null;
+			if (UI != null && !_kbNullWarned)
+			{
+				_kbNullWarned = true;
+				MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] Keyboard.current is unavailable or not added.");
+			}
+			return null;
+		}
+		catch (Exception ex)
+		{
+			_kbCache = null;
+			_kbRetryTime = Time.unscaledTime + 1f;
+			ReportOpenKeyException("GetKeyboard", ex);
+			return null;
+		}
 	}
 
 	/// <summary>面板主循环：负责面板重建、显示与隐藏、按需加载，以及行的节流刷新。</summary>
@@ -882,6 +1022,7 @@ public class Main : MelonMod
 		{
 			RestoreHint();
 		}
+		StepCarryOver();
 		try
 		{
 			// 每帧最多构建 6 行，避免一次性生成大量 UI 造成卡顿。
@@ -934,6 +1075,12 @@ public class Main : MelonMod
 			_loadRequestTime.Clear();
 			_lazyLoadCooldown = 0f;
 			_pendingConfirmType = 0;
+			_selectedIndex = 0;
+			_hasSelectedUi = false;
+			_rowErrLogged.Clear();
+			_activeSetDirty = true;
+			_lastRefresh = 0f;
+			_lastActiveCount = -1;
 		}
 		if (UI == null || UI.Root == null)
 		{
@@ -1010,21 +1157,45 @@ public class Main : MelonMod
 			{
 				UI.HideAuto();
 			}
+			bool openKeyPressed = false;
+			string openKeySource = null;
 			try
 			{
 				Keyboard cachedKeyboard = GetCachedKeyboard();
 				// 同一帧刚关闭过就不再响应开关，防止抖一下又被打开。
 				if (cachedKeyboard != null && ClosedFrame != Time.frameCount && (cachedKeyboard.homeKey.wasPressedThisFrame || cachedKeyboard.deleteKey.wasPressedThisFrame))
 				{
-					PanelVisible = true;
-					_suppressAutoShow = false;
-					OpenedFrame = Time.frameCount;
-					shouldShow = true;
-					MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Panel opened by Home/Delete.");
+					openKeyPressed = true;
+					openKeySource = "Home/Delete";
 				}
 			}
-			catch
+			catch (Exception ex)
 			{
+				ReportOpenKeyException("InputSystem", ex);
+			}
+			if (!openKeyPressed && _legacyInputUsable && ClosedFrame != Time.frameCount)
+			{
+				try
+				{
+					if (Application.isFocused && (Input.GetKeyDown(KeyCode.Home) || Input.GetKeyDown(KeyCode.Delete)))
+					{
+						openKeyPressed = true;
+						openKeySource = "Home/Delete (LegacyFallback)";
+					}
+				}
+				catch (Exception ex)
+				{
+					_legacyInputUsable = false;
+					MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Legacy Input fallback disabled: " + ex.GetType().Name);
+				}
+			}
+			if (openKeyPressed)
+			{
+				PanelVisible = true;
+				_suppressAutoShow = false;
+				OpenedFrame = Time.frameCount;
+				shouldShow = true;
+				MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Panel opened by " + openKeySource + ".");
 			}
 		}
 		if (!shouldShow)
@@ -1045,43 +1216,6 @@ public class Main : MelonMod
 			// 否则关掉面板隔一阵再打开，那个状态名字还是红的，点一下就直接开了。
 			_pendingConfirmType = 0;
 		}
-		// 跨场景保留：切场景后如果恢复没成功（管理器还没就绪），隔 0.5 秒重试。
-		// 这段必须放在快照那段前面 —— 否则刚切完场景就先把快照扫掉了，等于白恢复。
-		if (_carryPending && _keepAcrossScene)
-		{
-			if (_carryRetryCount >= CarryRestoreMaxRetries)
-			{
-				_carryPending = false;
-				MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] carry-over gave up after " + _carryRetryCount + " retries.");
-			}
-			else if (Time.unscaledTime - _carryRetryAt > 0.5f)
-			{
-				_carryRetryAt = Time.unscaledTime;
-				_carryRetryCount++;
-				try
-				{
-					RestoreCarryOver();
-				}
-				catch (Exception ex)
-				{
-					ReportHotPathException("RestoreCarryOver", ex);
-				}
-			}
-		}
-		// 跨场景保留：开着的时候每 1.5 秒全量扫一次，这样切场景前手里一定有最新快照。
-		// 关闭时不跑，零开销。
-		if (_keepAcrossScene && Time.unscaledTime - _carrySnapshotAt > CarrySnapshotInterval)
-		{
-			_carrySnapshotAt = Time.unscaledTime;
-			try
-			{
-				SnapshotForCarryOver();
-			}
-			catch (Exception ex)
-			{
-				ReportHotPathException("SnapshotForCarryOver", ex);
-			}
-		}
 		try
 		{
 			StepLazyLoad();
@@ -1100,12 +1234,19 @@ public class Main : MelonMod
 		{
 		}
 		float time = Time.unscaledTime;
-		// 游戏侧数据发生变化时才重建激活集合。
+		// 游戏侧数据发生变化时才重建激活集合，并定期做 2 秒全量对账防屏外状态滞后。
 		if (_activeSetDirty && GetAbnormalList() != null)
 		{
 			_activeSetDirty = false;
+			_lastActiveSyncTime = time;
 			RebuildActiveSet();
 			RefreshActiveCount(force: true);
+		}
+		else if (time - _lastActiveSyncTime >= 2f && GetAbnormalList() != null)
+		{
+			_lastActiveSyncTime = time;
+			RebuildActiveSet();
+			RefreshActiveCount(force: false);
 		}
 		// 行刷新节流：有变化时最快 0.05 秒一次，另外 0.5 秒兜底刷新一次。
 		if ((UI.RowsDirty && time - _lastRefresh >= 0.05f) || time - _lastRefresh > 0.5f)
@@ -1171,6 +1312,7 @@ public class Main : MelonMod
 			CanvasGroup canvasGroup = _condGroups[i];
 			if (canvasGroup == null)
 			{
+				_condGroupsOwner = null;
 				continue;
 			}
 			try
@@ -1225,6 +1367,11 @@ public class Main : MelonMod
 	/// </summary>
 	internal static void SetSelected(int index)
 	{
+		if (Rows.Count == 0)
+		{
+			return;
+		}
+		index = Mathf.Clamp(index, 0, Rows.Count - 1);
 		int previousIndex = _selectedIndex;
 		_selectedIndex = index;
 		_hasSelectedUi = true;
@@ -1263,7 +1410,7 @@ public class Main : MelonMod
 			// 一旦被判定为不可用就永久屏蔽（游戏 API 无法设置该状态）。
 			bool isBlocked = (statusRow.Blocked = statusRow.Blocked || UnavailableTypes.Contains((int)statusRow.Type));
 			// 危险状态：名字要染警示色，其中「已点过一次等确认」的那个还要再红一档。
-			bool isRisky = RiskyStatuses.ContainsKey((int)statusRow.Type);
+			bool isRisky = IsRiskyStatus((int)statusRow.Type);
 			bool isArmed = isRisky && _pendingConfirmType == (int)statusRow.Type;
 			if (statusRow.Data == null && !isBlocked && probeData)
 			{
@@ -1903,6 +2050,12 @@ public class Main : MelonMod
 		return RiskyStatuses.TryGetValue(typeId, out string known) ? known : null;
 	}
 
+	/// <summary>统一判定某状态是否有风险（覆盖静态 7 项名单与运行时 DetectSaveRisk 现场判出）。</summary>
+	private static bool IsRiskyStatus(int typeId)
+	{
+		return KnownSaveRisk(typeId) != null;
+	}
+
 	/// <summary>
 	/// 取一个状态在面板上显示的名字 —— 必须与行内显示完全一致。
 	///
@@ -1947,7 +2100,7 @@ public class Main : MelonMod
 	private static void WarnRiskyFirstClick(int typeId)
 	{
 		string name = GetDisplayName(typeId);
-		string reason = RiskyStatuses.TryGetValue(typeId, out string known) ? known : "有风险";
+		string reason = KnownSaveRisk(typeId) ?? "有风险";
 		MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] risky status first click: " + name + " (" + typeId + ") - " + reason + "; not applied, needs a second click.");
 		ShowHintWarning("⚠ " + name + "：" + reason + "。这个状态可能会导致坏档，建议测试之前先存档 —— 再点一次才会真正开启");
 	}
@@ -2123,7 +2276,8 @@ public class Main : MelonMod
 		// 已经开着的危险状态再按 A/D 调等级时如果也拦，就变成升一级要点两下
 		// （A/D 还支持长按连发），既烦又没意义 —— 风险在开启那一刻就已经承担了。
 		// 关闭（targetLevel <= 0）同样不受影响，照常一下关掉。
-		if (currentLevel <= 0 && targetLevel > 0 && RiskyStatuses.ContainsKey(type))
+		bool confirmedRisky = false;
+		if (currentLevel <= 0 && targetLevel > 0 && IsRiskyStatus(type))
 		{
 			if (_pendingConfirmType != type)
 			{
@@ -2133,8 +2287,8 @@ public class Main : MelonMod
 				return;
 			}
 			_pendingConfirmType = 0;
-			WarnRiskySecondClick(type);
-			// 这里不 return —— 继续往下把它真正挂上。
+			confirmedRisky = true;
+			// 这里不 return —— 先完成实际校验与开启，成功后再弹出红色确认提示。
 		}
 		else if (_pendingConfirmType != 0)
 		{
@@ -2165,37 +2319,28 @@ public class Main : MelonMod
 			}
 			else if (oppositeLevel > 0)
 			{
+				int oppositeLeft = -1;
 				try
 				{
 					abnormalList.RemoveAbnormal((AbnormalType)oppositeType);
-					_activeTypes.Remove(oppositeType);
-					removedOppositeLevel = oppositeLevel;
-					MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] protection pair: swapped " + oppositeType + " -> " + type + ".");
+					oppositeLeft = abnormalList.GetAbnormalLevel((AbnormalType)oppositeType);
 				}
 				catch (Exception ex)
 				{
 					MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] protection pair swap failed: type " + oppositeType + ", msg=" + ex.Message);
-					// 【v1.0.31 修复】fail-open → fail-closed：
-					// 移除旧加护失败时若继续往下走，会走到 AddAbnormal 把新加护加上，
-					// 结果两个互斥状态同时存在，与「二选一」的设计相悖。
-					// 所以这里必须验证「确实归零」才放行。
 					ShowHintWarning("「" + GetDisplayName((int)row.Type) + "」需要先移除护符互斥的另一项，但移除失败，本次未切换。");
 					return;
 				}
-				
-				// 【v1.0.31 修复】移除后立即验证确实归零，防止 API 静默失败。
-				if (oppositeLevel > 0)
+				// 严格校验 == 0 才算移除成功（-1 读取异常与 > 0 未归零一律拦截）。
+				if (oppositeLeft != 0)
 				{
-					int oppositeLeft = -1;
-					try { oppositeLeft = abnormalList.GetAbnormalLevel((AbnormalType)oppositeType); }
-					catch { }
-					if (oppositeLeft > 0)
-					{
-						MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] protection pair: opposite type " + oppositeType + " still at level " + oppositeLeft + " after RemoveAbnormal; aborting swap.");
-						ShowHintWarning("「" + GetDisplayName((int)row.Type) + "」与当前护符互斥，但旧的那项没能移除（仍为 Lv" + oppositeLeft + "），本次未切换。请再点一次试试。");
-						return;
-					}
+					MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] protection pair: opposite type " + oppositeType + " check returned level " + oppositeLeft + " after RemoveAbnormal; aborting swap.");
+					ShowHintWarning("「" + GetDisplayName((int)row.Type) + "」与当前护符互斥，但旧的那项没能移除（当前值 " + oppositeLeft + "），本次未切换。请再点一次试试。");
+					return;
 				}
+				_activeTypes.Remove(oppositeType);
+				removedOppositeLevel = oppositeLevel;
+				MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] protection pair: swapped " + oppositeType + " -> " + type + ".");
 			}
 		}
 		// 游戏在异常状态列表为空时会卡死，因此禁止取消最后一个状态。
@@ -2236,6 +2381,7 @@ public class Main : MelonMod
 				return;
 			}
 		}
+		int actualLevel = -1;
 		try
 		{
 			if (targetLevel <= 0)
@@ -2248,34 +2394,23 @@ public class Main : MelonMod
 			else if (targetLevel < currentLevel)
 			{
 				// 降级必须走游戏的 DownAbnormal，不能拿 AddAbnormal 传一个更小的等级。
-				//
-				// AddAbnormal 对**已经挂着**的状态，语义是「升到指定等级」（内部取较高者），
-				// 传更小的值不会把它降下来 —— 这就是「按 A 减不动、只有 Lv1 能按 A 清掉」
-				// 的原因：那时 targetLevel 是 0，走的是上面 RemoveAbnormal 那条路。
-				//
-				// DownAbnormal 一次只降一级，所以按差值循环。
 				int steps = currentLevel - targetLevel;
 				for (int i = 0; i < steps; i++)
 				{
 					abnormalList.DownAbnormal(row.Type);
 				}
-				// 校验一次：游戏那边未必真的降下来了（个别状态可能对降级有内部保护）。
-				// 不一致就记日志 —— 否则会出现「面板显示 Lv2、实际还挂着 Lv4」这种静默错位。
-				try
-				{
-					int levelAfterDown = abnormalList.GetAbnormalLevel(row.Type);
-					if (levelAfterDown != targetLevel)
-					{
-						MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] level change did not take effect: type " + type + " wanted Lv" + targetLevel + " but is Lv" + levelAfterDown);
-					}
-				}
-				catch
-				{
-				}
 			}
 			else
 			{
 				abnormalList.AddAbnormal(row.Type, targetLevel);
+			}
+			try
+			{
+				actualLevel = abnormalList.GetAbnormalLevel(row.Type);
+			}
+			catch
+			{
+				actualLevel = -1;
 			}
 		}
 		catch (Exception setError)
@@ -2296,6 +2431,8 @@ public class Main : MelonMod
 			{
 			}
 			RestoreProtection(abnormalList, oppositeType, removedOppositeLevel);
+			RebuildActiveSet();
+			RefreshActiveCount(force: false);
 			if (currentLevel > 0)
 			{
 				MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] level change failed for type " + type + " (" + currentLevel + " -> " + targetLevel + "), left unchanged");
@@ -2314,11 +2451,38 @@ public class Main : MelonMod
 				return;
 			}
 		}
-		if (targetLevel > 0)
+		if (targetLevel > 0 && currentLevel == 0 && actualLevel == 0)
+		{
+			RestoreProtection(abnormalList, oppositeType, removedOppositeLevel);
+			_activeTypes.Remove(type);
+			MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] set abnormal had no effect: type " + type + " remained Lv0 after AddAbnormal(" + targetLevel + ").");
+			ShowHintWarning("「" + GetDisplayName(type) + "」未能生效，请检查状态详情或稍后再试");
+			RefreshActiveCount(force: false);
+			try { RefreshRows(); } catch { }
+			return;
+		}
+		if (targetLevel < currentLevel && actualLevel >= 0 && actualLevel != targetLevel)
+		{
+			MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] level change did not take effect: type " + type + " wanted Lv" + targetLevel + " but is Lv" + actualLevel);
+		}
+		if (targetLevel <= 0 && actualLevel > 0)
+		{
+			MelonLogger.Warning("[AllAbnormalMod][DYJ-CBWP-YD-XL] remove abnormal had no effect: type " + type + " remained Lv" + actualLevel);
+		}
+		bool isNowActive = (actualLevel >= 0) ? (actualLevel > 0) : (targetLevel > 0);
+		if (isNowActive)
 		{
 			_activeTypes.Add(type);
-			// 刚把这个状态打开：如果是会弄坏存档的那类，立刻提醒（只提醒，不阻止）。
-			WarnSaveRiskOnApply(row, type);
+			if (confirmedRisky)
+			{
+				WarnRiskySecondClick(type);
+				RiskWarned.Add(type);
+			}
+			else
+			{
+				// 刚把这个状态打开：如果是会弄坏存档的那类，立刻提醒（只提醒，不阻止）。
+				WarnSaveRiskOnApply(row, type);
+			}
 		}
 		else
 		{
@@ -2339,6 +2503,18 @@ public class Main : MelonMod
 	{
 		if (row == null)
 		{
+			return;
+		}
+		int typeId = (int)row.Type;
+		if (row.Blocked || UnavailableTypes.Contains(typeId))
+		{
+			row.Blocked = true;
+			if (!_loggedBlockedClick)
+			{
+				_loggedBlockedClick = true;
+				MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Clicked a blocked status: type " + typeId + " (ignored, no game API call)");
+			}
+			ShowHintWarning("该状态无法通过游戏接口设置（已屏蔽），详见 Mods\\AllAbnormalMod_blocked.txt");
 			return;
 		}
 		// 数据尚未加载：先发起按需加载，本次点击不处理。
@@ -2426,6 +2602,18 @@ public class Main : MelonMod
 		{
 			return;
 		}
+		int typeId = (int)row.Type;
+		if (row.Blocked || UnavailableTypes.Contains(typeId))
+		{
+			row.Blocked = true;
+			if (!_loggedBlockedClick)
+			{
+				_loggedBlockedClick = true;
+				MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Clicked a blocked status: type " + typeId + " (ignored, no game API call)");
+			}
+			ShowHintWarning("该状态无法通过游戏接口设置（已屏蔽），详见 Mods\\AllAbnormalMod_blocked.txt");
+			return;
+		}
 		if (row.Data == null)
 		{
 			// 同 ToggleRow：已放弃重试的行，按 A/D 也是一次手动重试。
@@ -2508,6 +2696,12 @@ public class Main : MelonMod
 					statusRow.Data = arrived;
 					NameCache.Remove(type);
 					CacheRowName(statusRow);
+					statusRow.LastName = null;
+					JudgeSaveRisk(type, arrived);
+					if (UI != null)
+					{
+						UI.RowsDirty = true;
+					}
 					continue;
 				}
 				_loadAttempts.TryGetValue(type, out var timedOut);

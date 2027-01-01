@@ -1,6 +1,6 @@
 ﻿# =====================================================================
 #  极端场景压测 —— 自动部分
-#  说明：面板交互需要真按键（keybd_event 对 Unity Input System 无效），
+#  说明：面板交互按键（如 Home/Delete）需带扩展键标志的 keybd_event 或人工真按键（CUA/SendInput 对该游戏无效），
 #        所以本脚本只覆盖「不需要按键」的自动化项：
 #          A. 长时间挂机（默认 10 分钟）—— 查内存泄漏
 #          B. 反复冷启动（默认 5 轮）—— 查启动过程是否稳定、是否有残留
@@ -13,6 +13,7 @@
 # =====================================================================
 
 param(
+    [string]$GameDir = '',
     [int]$IdleMinutes = 10,
     [int]$ColdRounds  = 5,
     [switch]$SkipIdle,
@@ -21,7 +22,37 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
-$g    = 'C:\Users\asus\Downloads\SiNiSistar2_v1_2_0.zip\SiNiSistar2_v1_2_0\WIN'
+function Find-SiNiGameDir {
+    param([string]$Explicit)
+    if ($Explicit) {
+        if (Test-Path -LiteralPath (Join-Path $Explicit 'SiNiSistar2.exe')) { return $Explicit }
+        Write-Error ("指定的 GameDir 里找不到 SiNiSistar2.exe：" + $Explicit)
+        exit 1
+    }
+    $cands = @('E:\SteamLibrary\steamapps\common\SiNiSistar 2')
+    try {
+        $steamPath = (Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -Name SteamPath -ErrorAction SilentlyContinue).SteamPath
+        if ($steamPath) {
+            $steamPath = $steamPath -replace '/', '\'
+            $cands += Join-Path $steamPath 'steamapps\common\SiNiSistar 2'
+            $vdf = Join-Path $steamPath 'steamapps\libraryfolders.vdf'
+            if (Test-Path -LiteralPath $vdf) {
+                $vdfContent = Get-Content -LiteralPath $vdf -Raw -ErrorAction SilentlyContinue
+                foreach ($m in [regex]::Matches($vdfContent, '"path"\s+"([^"]+)"')) {
+                    $lib = $m.Groups[1].Value -replace '\\\\', '\'
+                    $cands += Join-Path $lib 'steamapps\common\SiNiSistar 2'
+                }
+            }
+        }
+    } catch { }
+    foreach ($c in $cands) {
+        if ($c -and (Test-Path -LiteralPath (Join-Path $c 'SiNiSistar2.exe'))) { return $c }
+    }
+    Write-Error "未能自动探测到 SiNiSistar 2 游戏目录，请通过 -GameDir 参数指定。"
+    exit 1
+}
+
+$g    = Find-SiNiGameDir -Explicit $GameDir
 $exe  = Join-Path $g 'SiNiSistar2.exe'
 $log  = Join-Path $g 'MelonLoader\Latest.log'
 $out  = 'C:\Users\asus\AppData\Local\Temp\dsh_stress'
@@ -64,7 +95,6 @@ if (-not $SkipIdle) {
                 cpuPct = [math]::Round($d / 10000.0 * 100, 2)
                 workMB = [math]::Round($p.WorkingSet64 / 1MB, 1)
                 privMB = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
-                gcMB   = [math]::Round([GC]::GetTotalMemory($false) / 1MB, 1)
                 threads = $p.Threads.Count
                 handles = $p.HandleCount
             }

@@ -38,6 +38,7 @@ echo.
 
 set FILES=文件清单.txt
 if exist build_info.txt set FILES=%FILES% build_info.txt
+if exist "MelonLoader\Latest.log" set FILES=%FILES% "MelonLoader\Latest.log"
 if exist "MelonLoader\Logs" set FILES=%FILES% "MelonLoader\Logs"
 if exist "Mods" set FILES=%FILES% "Mods"
 if exist "UserData" set FILES=%FILES% "UserData"
@@ -46,6 +47,7 @@ if exist "MelonLoader\net6\MelonLoader.dll" set FILES=%FILES% "MelonLoader\net6\
 if exist install.ps1 set FILES=%FILES% install.ps1
 
 tar -a -c -f "%OUT%" %FILES%
+if exist "文件清单.txt" del /q "文件清单.txt"
 if not exist "%OUT%" goto TARFAIL
 
 echo.
@@ -54,10 +56,12 @@ echo   完成！
 echo     %CD%\%OUT%
 echo.
 echo   把这个 zip 发给作者就行。
+echo   （注意：包内含游戏目录路径与系统目录清单，发前可自行核对）
 echo ============================================================
 goto END
 
 :NODIR
+if exist "文件清单.txt" del /q "文件清单.txt"
 echo.
 echo [错误] 这里不是游戏目录 - 没找到 SiNiSistar2.exe
 echo        请把本文件放到游戏目录里再运行。

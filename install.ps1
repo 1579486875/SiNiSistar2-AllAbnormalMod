@@ -12,6 +12,35 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$script:PlainConsole = $false
+
+# 控制台安全输出：个别旧版控制台在 chcp 65001 下调用 Write-Ui -ForegroundColor
+# 会触发 Win32 0x1F（写入控制台输出缓冲区失败），命中一次后自动降级为纯文本输出。
+function Write-Ui {
+    param(
+        [string]$Text = "",
+        [string]$Color = ""
+    )
+    if (-not $script:PlainConsole) {
+        try {
+            if ([string]::IsNullOrEmpty($Color)) {
+                Write-Ui $Text
+            } else {
+                Write-Ui $Text -Color $Color
+            }
+            return
+        } catch {
+            $script:PlainConsole = $true
+        }
+    }
+    try {
+        [Console]::WriteLine($Text)
+    } catch {
+        try {
+            [Console]::Out.WriteLine($Text)
+        } catch { }
+    }
+}
 
 # 递归搜索时跳过的目录名（小写比较）——避免钻进系统目录浪费时间
 $script:SkipNames = @(
@@ -144,7 +173,8 @@ function Find-GameUnder {
 
         $subs = $null
         try {
-            $subs = Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue
+            $subs = @(Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue |
+                Where-Object { -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) })
             # 截断之前先让「名字像这个游戏」的排前面。原来直接 -First 是取文件系统
             # 枚举顺序的前 N 个，父目录里有 200+ 个子目录时，排在后面的游戏目录会被静默丢掉。
             if ($subs -and $subs.Count -gt $maxChildren) {
@@ -392,31 +422,68 @@ function Get-AllCandidates {
 #   ② 注册表卸载项里有「.NET Runtime」/「Windows Desktop Runtime」且主版本 == 6
 function Test-DotNetRuntime {
     $majors = New-Object System.Collections.ArrayList
-    $has6 = $false
+    $hasX64_6 = $false
+    $hasX86_6 = $false
 
-    # ① dotnet --list-runtimes
+    $pf64 = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $pf86 = ${env:ProgramFiles(x86)}
+
+    # ① 直接扫描 64 位 Program Files 下的 shared 运行时目录（不受 PATH 或 x86 dotnet 遮蔽影响）
+    if ($pf64) {
+        foreach ($fw in @('Microsoft.NETCore.App', 'Microsoft.WindowsDesktop.App')) {
+            $fwDir = Join-Path $pf64 ("dotnet\shared\" + $fw)
+            if (-not (Test-Path -LiteralPath $fwDir -PathType Container)) { continue }
+            try {
+                foreach ($vd in (Get-ChildItem -LiteralPath $fwDir -Directory -ErrorAction SilentlyContinue)) {
+                    if ($vd.Name -match '^(\d+)\.') {
+                        $mj = [int]$Matches[1]
+                        [void]$majors.Add($mj)
+                        if ($mj -eq 6) { $hasX64_6 = $true }
+                    }
+                }
+            } catch { }
+        }
+    }
+
+    # ② 调用 dotnet --list-runtimes（优先 64 位 dotnet.exe），并按路径区分 x64 / x86
+    $dotnetExe = $null
+    if ($pf64) {
+        $cand64 = Join-Path $pf64 'dotnet\dotnet.exe'
+        if (Test-Path -LiteralPath $cand64 -PathType Leaf) { $dotnetExe = $cand64 }
+    }
+    if (-not $dotnetExe) { $dotnetExe = 'dotnet' }
     try {
-        $lines = & dotnet --list-runtimes 2>$null
+        $lines = & $dotnetExe --list-runtimes 2>$null
         foreach ($ln in $lines) {
-            if ($ln -match 'Microsoft\.(NETCore|WindowsDesktop)\.App\s+(\d+)\.') {
+            if ($ln -match 'Microsoft\.(NETCore|WindowsDesktop)\.App\s+(\d+)\.[^\[]*\[([^\]]+)\]') {
                 $mj = [int]$Matches[2]
+                $rtPath = $Matches[3]
                 [void]$majors.Add($mj)
-                if ($mj -eq 6) { $has6 = $true }
+                $isX86 = ($pf86 -and $rtPath.StartsWith($pf86, [System.StringComparison]::OrdinalIgnoreCase)) -or ($rtPath -match 'Program Files \(x86\)')
+                if ($mj -eq 6) {
+                    if ($isX86) { $hasX86_6 = $true } else { $hasX64_6 = $true }
+                }
             }
         }
     } catch { }
 
-    # ② 注册表兜底（dotnet 命令不在 PATH 时）
-    if ($majors.Count -eq 0) {
+    # ③ 始终扫 64 位与 32 位卸载注册表补充检测（不再因上面搜到 8/9/10 就跳过 6.x）
+    foreach ($regPath in @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )) {
         try {
-            $keys = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue
+            $keys = Get-ItemProperty $regPath -ErrorAction SilentlyContinue
             foreach ($k in $keys) {
                 $dn = $k.DisplayName
                 if ($null -eq $dn) { continue }
                 if ($dn -match '(Windows Desktop Runtime|Microsoft \.NET Runtime|Microsoft ASP\.NET Core Runtime).*?(\d+)\.') {
                     $mj = [int]$Matches[2]
                     [void]$majors.Add($mj)
-                    if ($mj -eq 6) { $has6 = $true }
+                    if ($mj -eq 6) {
+                        if ($dn -match '\(x86\)|\bx86\b') { $hasX86_6 = $true }
+                        else { $hasX64_6 = $true }
+                    }
                 }
             }
         } catch { }
@@ -424,7 +491,7 @@ function Test-DotNetRuntime {
 
     $max = 0
     foreach ($m in $majors) { if ($m -gt $max) { $max = $m } }
-    return @{ Ok = $has6; MaxMajor = $max }
+    return @{ Ok = $hasX64_6; MaxMajor = $max; HasX86Only = (-not $hasX64_6 -and $hasX86_6) }
 }
 
 function Get-GameVersion($dir) {
@@ -449,7 +516,7 @@ function Get-DllVersion($dllPath) {
 
 # 按需同步：文件大小一样就跳过，只复制真正有变化的。
 # 更新时通常只有 AllAbnormalMod.dll 变了，几秒钟就能装完。
-function Sync-Tree($srcDir, $dstDir) {
+function Sync-Tree($srcDir, $dstDir, [switch]$VerifyHash) {
     $copied = 0
     $skipped = 0
     if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
@@ -462,10 +529,13 @@ function Sync-Tree($srcDir, $dstDir) {
         if (Test-Path -LiteralPath $target) {
             try {
                 $dst = Get-Item -LiteralPath $target
-                # 判据从「只看大小」升级成「大小 + 修改时间都相同」。
-                # 只看大小的坑：语言包里改一个词（同字节数替换）新旧文件大小完全一样，
-                # 于是这个文件永远不会被更新，而安装器照样打印「更新完成」——假成功。
-                if ($dst.Length -eq $f.Length -and $dst.LastWriteTimeUtc -eq $f.LastWriteTimeUtc) {
+                if ($VerifyHash) {
+                    if ($dst.Length -eq $f.Length) {
+                        $hSrc = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash
+                        $hDst = (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash
+                        if ($hSrc -and $hSrc -eq $hDst) { $needCopy = $false }
+                    }
+                } elseif ($dst.Length -eq $f.Length -and $dst.LastWriteTimeUtc -eq $f.LastWriteTimeUtc) {
                     $needCopy = $false
                 }
             } catch { }
@@ -514,10 +584,13 @@ function Remove-NestedResidue($gameDir) {
 # 逐字节读、按原编码写回，只动这一行，BOM / 换行 / 其余内容都不碰。
 function Set-OfflineGeneration([string]$cfgPath) {
     try {
-        $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($cfgPath))
+        $raw = [System.IO.File]::ReadAllBytes($cfgPath)
+        $hasBom = ($raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF)
+        $offset = if ($hasBom) { 3 } else { 0 }
+        $text = [System.Text.Encoding]::UTF8.GetString($raw, $offset, $raw.Length - $offset)
         $new = [regex]::Replace($text, '(?im)^([ \t]*force_offline_generation[ \t]*=[ \t]*)false([ \t]*)(\r?)$', '${1}true${2}${3}')
         if ($new -ceq $text) { return $false }
-        [System.IO.File]::WriteAllText($cfgPath, $new, (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText($cfgPath, $new, (New-Object System.Text.UTF8Encoding($hasBom)))
         return $true
     } catch {
         return $false
@@ -535,23 +608,33 @@ function Test-NonAsciiPath([string]$dir) {
 function Install-Into($gameDir) {
     $srcRoot = Join-Path $PSScriptRoot "ModData"
 
-    # ⓪ 安装包完整性：源目录缺 ModData 就没法往下走。
-    #    2026-12-15 玩家截图：解压不完整（只有 install.bat、没有 ModData），
-    #    但报错一路走到「写入 version.dll 失败 → 请确认游戏已关闭后重试」，方向完全错了。
-    $verProbe = Join-Path $srcRoot "version.dll"
-    if (-not (Test-Path -LiteralPath $verProbe)) {
-        Write-Host ""
-        Write-Host "==========================================================" -ForegroundColor Red
-        Write-Host "  【重要】安装包不完整 —— 找不到 ModData\version.dll" -ForegroundColor Red
-        Write-Host ""
-        Write-Host "  你现在运行的是 install.bat，但它旁边的 ModData 文件夹缺失或不完整。" -ForegroundColor Yellow
-        Write-Host "  ModData 里装着 MelonLoader 运行时（约 120 MB）。" -ForegroundColor Yellow
-        Write-Host ""
-        Write-Host "  请把下载的 zip 整个解压出来再运行，别只把 install.bat 单独拿出来。" -ForegroundColor White
-        Write-Host "  解压到纯英文路径更稳（例如 D:\SiNiSistar2-Mod）。" -ForegroundColor White
-        Write-Host "==========================================================" -ForegroundColor Red
-        Write-Host ""
-        return
+    # ⓪ 安装包完整性：一次核查 4 个关键源路径，缺任一项都提前给出明确原因
+    $requiredItems = @(
+        @{ Path = (Join-Path $srcRoot "version.dll"); Label = "ModData\version.dll"; IsDir = $false },
+        @{ Path = (Join-Path $srcRoot "MelonLoader"); Label = "ModData\MelonLoader\"; IsDir = $true },
+        @{ Path = (Join-Path $srcRoot "Mods\AllAbnormalMod.dll"); Label = "ModData\Mods\AllAbnormalMod.dll"; IsDir = $false },
+        @{ Path = (Join-Path $srcRoot "Localize\ZH_CN"); Label = "ModData\Localize\ZH_CN\"; IsDir = $true }
+    )
+    $missingItems = @()
+    foreach ($req in $requiredItems) {
+        $pt = if ($req.IsDir) { 'Container' } else { 'Leaf' }
+        if (-not (Test-Path -LiteralPath $req.Path -PathType $pt)) {
+            $missingItems += $req.Label
+        }
+    }
+    if ($missingItems.Count -gt 0) {
+        Write-Ui ""
+        Write-Ui "==========================================================" -Color Red
+        Write-Ui ("  【重要】安装包不完整 —— 缺少 " + ($missingItems -join "、")) -Color Red
+        Write-Ui ""
+        Write-Ui "  ModData 里装着 MelonLoader 运行时、Mod 本体与语言包（解包约 66 MB）。" -Color Yellow
+        Write-Ui "  常见原因是没有完整解压 zip，或者文件被杀毒软件误删/隔离。" -Color Yellow
+        Write-Ui ""
+        Write-Ui "  请把下载的 zip 整个解压到纯英文文件夹（例如 D:\SiNiSistar2-Mod）再运行，" -Color White
+        Write-Ui "  如被杀软拦截请先恢复或加入白名单后重新解压。" -Color White
+        Write-Ui "==========================================================" -Color Red
+        Write-Ui ""
+        return $false
     }
 
     # ---- 装之前先查几个会直接导致失败的环境问题，别等写一半才炸 ----
@@ -560,51 +643,51 @@ function Install-Into($gameDir) {
         #    写到一半必然抛异常，留下「框架新、mod 旧」这类半更新状态。
         $running = @(Get-Process -Name "SiNiSistar2" -ErrorAction SilentlyContinue)
         if ($running.Count -gt 0) {
-            Write-Host ""
-            Write-Host "==========================================================" -ForegroundColor Red
-            Write-Host "  【重要】游戏正在运行，现在装会失败" -ForegroundColor Red
-            Write-Host ""
-            Write-Host "  安装要覆盖 Mods\AllAbnormalMod.dll 和 MelonLoader 里的文件，" -ForegroundColor Yellow
-            Write-Host "  游戏开着的时候这些文件是锁住的，写不进去。" -ForegroundColor Yellow
-            Write-Host "  更麻烦的是会装到一半中断 —— 框架换了、mod 没换，反而更乱。" -ForegroundColor Yellow
-            Write-Host ""
-            Write-Host "  请先关掉游戏，再重新运行 install.bat。" -ForegroundColor White
-            Write-Host "==========================================================" -ForegroundColor Red
-            Write-Host ""
-            return
+            Write-Ui ""
+            Write-Ui "==========================================================" -Color Red
+            Write-Ui "  【重要】游戏正在运行，现在装会失败" -Color Red
+            Write-Ui ""
+            Write-Ui "  安装要覆盖 Mods\AllAbnormalMod.dll 和 MelonLoader 里的文件，" -Color Yellow
+            Write-Ui "  游戏开着的时候这些文件是锁住的，写不进去。" -Color Yellow
+            Write-Ui "  更麻烦的是会装到一半中断 —— 框架换了、mod 没换，反而更乱。" -Color Yellow
+            Write-Ui ""
+            Write-Ui "  请先关掉游戏，再重新运行 install.bat。" -Color White
+            Write-Ui "==========================================================" -Color Red
+            Write-Ui ""
+            return $false
         }
 
-        # ② .NET 运行时：这是 MelonLoader 起不来的头号原因，而且症状是
-        #    「Fatal error - Failed to load il2cpp」，玩家根本看不出是缺运行时。
-        #    只提示、不阻止安装 —— 检测可能有盲区（精简版系统 / 绿色版运行时），
-        #    因为检测不到就拒绝装，反而会把能跑的人挡在外面。
+        # ② .NET 运行时：必须存在 x64 的 6.x
         $dn = Test-DotNetRuntime
         if (-not $dn.Ok) {
-            Write-Host ""
-            Write-Host "==========================================================" -ForegroundColor Yellow
-            Write-Host "  【注意】没检测到 .NET 6 运行时" -ForegroundColor Yellow
-            Write-Host ""
-            if ($dn.MaxMajor -gt 6) {
-                Write-Host "  检测到的是 .NET $($dn.MaxMajor)，但 MelonLoader 只认 6.x。" -ForegroundColor DarkGray
-                Write-Host "  它的 runtimeconfig 写死 rollForward: LatestMinor —— 只在 6.x 内向前滚，" -ForegroundColor DarkGray
-                Write-Host "  不会跨大版本用 8 / 9 / 10。光装 8.0 不够，得再装一个 .NET 6。" -ForegroundColor DarkGray
+            Write-Ui ""
+            Write-Ui "==========================================================" -Color Yellow
+            Write-Ui "  【注意】没检测到 x64 的 .NET 6 运行时" -Color Yellow
+            Write-Ui ""
+            if ($dn.HasX86Only) {
+                Write-Ui "  检测到的是 32 位 (x86) 的 .NET 6，但游戏与 MelonLoader 是 64 位 (x64)，" -Color DarkGray
+                Write-Ui "  请另外下载并安装 x64 版本的 .NET Desktop Runtime 6.0。" -Color DarkGray
+            } elseif ($dn.MaxMajor -gt 6) {
+                Write-Ui "  检测到的是 .NET $($dn.MaxMajor)，但 MelonLoader 只认 6.x。" -Color DarkGray
+                Write-Ui "  它的 runtimeconfig 写死 rollForward: LatestMinor —— 只在 6.x 内向前滚，" -Color DarkGray
+                Write-Ui "  不会跨大版本用 8 / 9 / 10。光装高版本不够，得再装一个 x64 的 .NET 6。" -Color DarkGray
             } elseif ($dn.MaxMajor -gt 0) {
-                Write-Host "  检测到的最高主版本：$($dn.MaxMajor)（需要 6）" -ForegroundColor DarkGray
+                Write-Ui "  检测到的最高主版本：$($dn.MaxMajor)（需要 x64 的 6.x）" -Color DarkGray
             } else {
-                Write-Host "  这台机器上没找到任何 .NET 运行时。" -ForegroundColor DarkGray
+                Write-Ui "  这台机器上没找到任何 .NET 运行时。" -Color DarkGray
             }
-            Write-Host ""
-            Write-Host "  MelonLoader 需要它才能启动。系统自带的 .NET Framework 4.x 不算，" -ForegroundColor Yellow
-            Write-Host "  那是另外一套东西 —— 缺了它游戏启动时会弹：" -ForegroundColor Yellow
-            Write-Host "      Fatal error - Failed to load il2cpp" -ForegroundColor DarkGray
-            Write-Host ""
-            Write-Host "  下载（选 x64 的 Desktop Runtime）：" -ForegroundColor White
-            Write-Host "      https://dotnet.microsoft.com/download/dotnet/6.0" -ForegroundColor Cyan
-            Write-Host ""
-            Write-Host "  装完不用重装本 Mod，直接启动游戏即可。" -ForegroundColor DarkGray
-            Write-Host "  如果游戏本来就能跑，忽略这条继续装就行。" -ForegroundColor DarkGray
-            Write-Host "==========================================================" -ForegroundColor Yellow
-            Write-Host ""
+            Write-Ui ""
+            Write-Ui "  MelonLoader 需要它才能启动。系统自带的 .NET Framework 4.x 不算，" -Color Yellow
+            Write-Ui "  那是另外一套东西 —— 缺了它游戏启动时会弹：" -Color Yellow
+            Write-Ui "      Fatal error - Failed to load il2cpp" -Color DarkGray
+            Write-Ui ""
+            Write-Ui "  下载（选 x64 的 Desktop Runtime）：" -Color White
+            Write-Ui "      https://dotnet.microsoft.com/download/dotnet/6.0" -Color Cyan
+            Write-Ui ""
+            Write-Ui "  装完不用重装本 Mod，直接启动游戏即可。" -Color DarkGray
+            Write-Ui "  如果游戏本来就能跑，忽略这条继续装就行。" -Color DarkGray
+            Write-Ui "==========================================================" -Color Yellow
+            Write-Ui ""
         }
 
         # ③ 游戏在 Program Files 下：普通权限写不进去（Steam 默认库就在这儿）
@@ -614,67 +697,87 @@ function Install-Into($gameDir) {
                 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
             } catch { }
             if (-not $isAdmin) {
-                Write-Host ""
-                Write-Host "==========================================================" -ForegroundColor Red
-                Write-Host "  【重要】游戏装在 Program Files 下，需要管理员权限" -ForegroundColor Red
-                Write-Host ""
-                Write-Host "    $gameDir" -ForegroundColor Yellow
-                Write-Host ""
-                Write-Host "  Program Files 对普通用户是只读的，安装会报「拒绝访问」。" -ForegroundColor Yellow
-                Write-Host ""
-                Write-Host "  办法：右键 install.bat，选「以管理员身份运行」。" -ForegroundColor White
-                Write-Host "==========================================================" -ForegroundColor Red
-                Write-Host ""
-                return
+                Write-Ui ""
+                Write-Ui "==========================================================" -Color Red
+                Write-Ui "  【重要】游戏装在 Program Files 下，需要管理员权限" -Color Red
+                Write-Ui ""
+                Write-Ui "    $gameDir" -Color Yellow
+                Write-Ui ""
+                Write-Ui "  Program Files 对普通用户是只读的，安装会报「拒绝访问」。" -Color Yellow
+                Write-Ui ""
+                Write-Ui "  办法：右键 install.bat，选「以管理员身份运行」。" -Color White
+                Write-Ui "==========================================================" -Color Red
+                Write-Ui ""
+                return $false
             }
+        }
+
+        # ④ 复制前先做一次真实写权限探测，避免写到一半因只读或安全软件拦截中断
+        $writeProbe = Join-Path $gameDir (".allabnormalmod_writetest_" + [guid]::NewGuid().ToString("N") + ".tmp")
+        try {
+            [System.IO.File]::WriteAllText($writeProbe, "ok")
+            Remove-Item -LiteralPath $writeProbe -Force -ErrorAction SilentlyContinue
+        } catch {
+            Write-Ui ""
+            Write-Ui "==========================================================" -Color Red
+            Write-Ui "  【重要】当前没有该游戏目录的写入权限" -Color Red
+            Write-Ui ""
+            Write-Ui "    $gameDir" -Color Yellow
+            Write-Ui ""
+            Write-Ui "  可能原因：目录被设为只读、需要管理员权限，或被安全软件拦截。" -Color Yellow
+            Write-Ui "  细节：$($_.Exception.Message)" -Color DarkGray
+            Write-Ui "  请右键 install.bat 选「以管理员身份运行」，或检查目录权限后重试。" -Color White
+            Write-Ui "==========================================================" -Color Red
+            Write-Ui ""
+            return $false
         }
     }
 
     if ((Test-NonAsciiPath $gameDir) -and -not $DryRun) {
-        Write-Host ""
-        Write-Host "==========================================================" -ForegroundColor Red
-        Write-Host "  【重要】这个游戏路径里有中文或其他非英文字符" -ForegroundColor Red
-        Write-Host ""
-        Write-Host "    $gameDir" -ForegroundColor Yellow
-        Write-Host ""
-        Write-Host "  MelonLoader 遇到这种路径会启动失败 —— 文件能装进去，" -ForegroundColor Yellow
-        Write-Host "  但进游戏后按 Home / Delete 不会有任何反应。" -ForegroundColor Yellow
-        Write-Host ""
-        Write-Host "  这是 MelonLoader 自身的 bug（官方 issue #910，至今未修），" -ForegroundColor DarkGray
-        Write-Host "  与本 Mod 无关。解决办法：" -ForegroundColor DarkGray
-        Write-Host "    1. 关掉本安装器" -ForegroundColor White
-        Write-Host "    2. 把游戏文件夹改成纯英文名，或整个移到纯英文路径" -ForegroundColor White
-        Write-Host "       （例：D:\Games\SiNiSistar2）" -ForegroundColor DarkGray
-        Write-Host "    3. 再运行一次 install.bat" -ForegroundColor White
-        Write-Host ""
-        Write-Host "  * 只改外层的文件夹，游戏目录里面的东西一律别动 —— 尤其是" -ForegroundColor Red
-        Write-Host "    SiNiSistar2_Data 这个名字，改了就启动不了（会弹 Data folder not found）。" -ForegroundColor Red
-        Write-Host ""
-        Write-Host "  只改文件夹名不会丢存档，也不用重新下载游戏。" -ForegroundColor DarkGray
-        Write-Host "==========================================================" -ForegroundColor Red
-        Write-Host ""
+        Write-Ui ""
+        Write-Ui "==========================================================" -Color Red
+        Write-Ui "  【重要】这个游戏路径里有中文或其他非英文字符" -Color Red
+        Write-Ui ""
+        Write-Ui "    $gameDir" -Color Yellow
+        Write-Ui ""
+        Write-Ui "  MelonLoader 遇到这种路径会启动失败 —— 文件能装进去，" -Color Yellow
+        Write-Ui "  但进游戏后按 Home / Delete 不会有任何反应。" -Color Yellow
+        Write-Ui ""
+        Write-Ui "  这是 MelonLoader 自身的 bug（官方 issue #910，至今未修），" -Color DarkGray
+        Write-Ui "  与本 Mod 无关。解决办法：" -Color DarkGray
+        Write-Ui "    1. 关掉本安装器" -Color White
+        Write-Ui "    2. 把游戏文件夹改成纯英文名，或整个移到纯英文路径" -Color White
+        Write-Ui "       （例：D:\Games\SiNiSistar2）" -Color DarkGray
+        Write-Ui "    3. 再运行一次 install.bat" -Color White
+        Write-Ui ""
+        Write-Ui "  * 只改外层的文件夹，游戏目录里面的东西一律别动 —— 尤其是" -Color Red
+        Write-Ui "    SiNiSistar2_Data 这个名字，改了就启动不了（会弹 Data folder not found）。" -Color Red
+        Write-Ui ""
+        Write-Ui "  只改文件夹名不会丢存档，也不用重新下载游戏。" -Color DarkGray
+        Write-Ui "==========================================================" -Color Red
+        Write-Ui ""
         $go = "n"
         try { $go = Read-Host "  仍然要装到这个目录吗？（装好后面板一样打不开）(y/N)" } catch { }
         if ($null -ne $go) { $go = $go.Trim() }
         if ($go -ne "y" -and $go -ne "Y") {
-            Write-Host ""
-            Write-Host "  已取消。请先把游戏移到纯英文路径，再运行安装器。" -ForegroundColor Yellow
-            Write-Host ""
-            return
+            Write-Ui ""
+            Write-Ui "  已取消。请先把游戏移到纯英文路径，再运行安装器。" -Color Yellow
+            Write-Ui ""
+            return $false
         }
-        Write-Host ""
-        Write-Host "  继续安装。路径问题仍然存在，这一步需要你自己改。" -ForegroundColor Yellow
+        Write-Ui ""
+        Write-Ui "  继续安装。路径问题仍然存在，这一步需要你自己改。" -Color Yellow
     }
     $newVer = Get-DllVersion (Join-Path $srcRoot "Mods\AllAbnormalMod.dll")
     $oldVer = Get-DllVersion (Join-Path $gameDir "Mods\AllAbnormalMod.dll")
     $isUpdate = ($null -ne $oldVer)
 
-    Write-Host ""
-    Write-Host "==========================================================" -ForegroundColor Cyan
-    Write-Host "  游戏目录: $gameDir" -ForegroundColor Cyan
+    Write-Ui ""
+    Write-Ui "==========================================================" -Color Cyan
+    Write-Ui "  游戏目录: $gameDir" -Color Cyan
     $ver = Get-GameVersion $gameDir
     if ($ver -ne "?") {
-        Write-Host "  游戏版本: $ver" -ForegroundColor Cyan
+        Write-Ui "  游戏版本: $ver" -Color Cyan
         # 只取 build_info 里 '-' 前面的版本段。
         # 整串直接过滤非数字会把 build hash 一起吃进来：
         # v1.3.1-2b770f7 -> 1.3.127707（把 2b770f7 的数字当成了第四段）。
@@ -683,7 +786,7 @@ function Install-Into($gameDir) {
         if ([string]::IsNullOrEmpty($vnum)) { $vnum = "1.0" }
         try {
             if ([version]$vnum -lt [version]"1.2.0") {
-                Write-Host "  [注意] 游戏版本较旧，如异常请升级到 1.3.1" -ForegroundColor Yellow
+                Write-Ui "  [注意] 游戏版本较旧，如异常请升级到 1.3.1" -Color Yellow
             }
             # 1.5 ~ 1.9 这个区间的编号有两个来源，光看数字分不出来：
             #   1) 2023 年的「動作確認用ROM」v1.7.1 —— 开发中的测试版，
@@ -693,27 +796,27 @@ function Install-Into($gameDir) {
             # 「版本较旧」永远不会命中，玩家装了用不了还不知道为什么。
             # 不能断言（可能误伤未来正式版），只给提示让玩家自己确认。
             if ($vnum -match '^1\.[5-9]\.') {
-                Write-Host "  [注意] 游戏版本是 v$ver，这个编号比较特殊" -ForegroundColor Yellow
-                Write-Host "         如果它是 2023 年的「動作確認用ROM」（开发测试版），本 Mod 无法在上面运行；" -ForegroundColor Yellow
-                Write-Host "         正式版从 v1.0.1 重新编号，目前最新为 v1.3.1。" -ForegroundColor DarkGray
+                Write-Ui "  [注意] 游戏版本是 $ver，这个编号比较特殊" -Color Yellow
+                Write-Ui "         如果它是 2023 年的「動作確認用ROM」（开发测试版），本 Mod 无法在上面运行；" -Color Yellow
+                Write-Ui "         正式版从 v1.0.1 重新编号，目前最新为 v1.3.1。" -Color DarkGray
             }
         } catch { }
     }
     if (-not $isUpdate) {
-        Write-Host "  Mod 状态: 没装过，将全新安装 v$newVer" -ForegroundColor Green
+        Write-Ui "  Mod 状态: 没装过，将全新安装 v$newVer" -Color Green
     } elseif ($oldVer -eq $newVer) {
-        Write-Host "  Mod 状态: 已装 v$oldVer（与安装包同版本，将校验并修复缺失文件）" -ForegroundColor Green
+        Write-Ui "  Mod 状态: 已装 v$oldVer（与安装包同版本，将校验并修复缺失文件）" -Color Green
     } else {
-        Write-Host "  Mod 状态: 已装 v$oldVer  ->  将更新到 v$newVer" -ForegroundColor Green
+        Write-Ui "  Mod 状态: 已装 v$oldVer  ->  将更新到 v$newVer" -Color Green
     }
-    Write-Host "==========================================================" -ForegroundColor Cyan
+    Write-Ui "==========================================================" -Color Cyan
 
     # 早期安装器留下的嵌套目录先清掉：它不但占地方，还会让后面的同步白做
     if (Remove-NestedResidue $gameDir) {
-        Write-Host "  [清理] 发现旧版安装器留下的嵌套目录 MelonLoader\MelonLoader\，已删除" -ForegroundColor Yellow
+        Write-Ui "  [清理] 发现旧版安装器留下的嵌套目录 MelonLoader\MelonLoader\，已删除" -Color Yellow
     }
 
-    Write-Host "[1/4] 同步 MelonLoader 运行框架（含离线 IL2CPP 依赖）..."
+    Write-Ui "[1/4] 同步 MelonLoader 运行框架（含离线 IL2CPP 依赖）..."
     # version.dll 有 11 MB，同版本重复运行时没必要再写一遍：大小一致就跳过
     $verSrc = Join-Path $srcRoot "version.dll"
     $verDst = Join-Path $gameDir "version.dll"
@@ -729,182 +832,208 @@ function Install-Into($gameDir) {
         try {
             Copy-Item -LiteralPath $verSrc -Destination $verDst -Force -ErrorAction Stop
         } catch {
-            Write-Host "      写入 version.dll 失败：$($_.Exception.Message)" -ForegroundColor Red
-            Write-Host "      可能是游戏还开着（文件被占用），或者没有管理员权限。" -ForegroundColor Yellow
-            return
+            Write-Ui "      写入 version.dll 失败：$($_.Exception.Message)" -Color Red
+            Write-Ui "      可能是游戏还开着（文件被占用），或者没有管理员权限。" -Color Yellow
+            return $false
         }
     }
     try {
         $r1 = Sync-Tree (Join-Path $srcRoot "MelonLoader") (Join-Path $gameDir "MelonLoader")
-        Write-Host "      写入 $($r1.Copied) 个，跳过 $($r1.Skipped) 个已是最新的"
+        Write-Ui "      写入 $($r1.Copied) 个，跳过 $($r1.Skipped) 个已是最新的"
     } catch {
-        Write-Host "      同步 MelonLoader 失败：$($_.Exception.Message)" -ForegroundColor Red
-        Write-Host "      可能是游戏还开着（文件被占用），或者没有管理员权限。" -ForegroundColor Yellow
-        return
+        Write-Ui "      同步 MelonLoader 失败：$($_.Exception.Message)" -Color Red
+        Write-Ui "      可能是游戏还开着（文件被占用），或者没有管理员权限。" -Color Yellow
+        return $false
     }
-    Write-Host "[2/4] 安装 Mod 插件..."
+    Write-Ui "[2/4] 安装 Mod 插件..."
     $modDir = Join-Path $gameDir "Mods"
     if (-not (Test-Path $modDir)) { New-Item -ItemType Directory -Path $modDir -Force | Out-Null }
+    $srcModDll = Join-Path $srcRoot "Mods\AllAbnormalMod.dll"
+    $dstModDll = Join-Path $modDir "AllAbnormalMod.dll"
     try {
-        Copy-Item -LiteralPath (Join-Path $srcRoot "Mods\AllAbnormalMod.dll") -Destination (Join-Path $modDir "AllAbnormalMod.dll") -Force -ErrorAction Stop
+        Copy-Item -LiteralPath $srcModDll -Destination $dstModDll -Force -ErrorAction Stop
+        if ((Get-Item -LiteralPath $dstModDll).Length -ne (Get-Item -LiteralPath $srcModDll).Length) {
+            throw "复制后的文件大小与安装包不一致"
+        }
     } catch {
-        Write-Host "      写入 AllAbnormalMod.dll 失败：$($_.Exception.Message)" -ForegroundColor Red
-        Write-Host "      请确认游戏已关闭后重试。" -ForegroundColor Yellow
-        return
+        Write-Ui "      写入 AllAbnormalMod.dll 失败：$($_.Exception.Message)" -Color Red
+        Write-Ui "      请确认游戏已关闭后重试。" -Color Yellow
+        return $false
     }
-    Write-Host "[3/4] 安装简体中文语言包..."
+    Write-Ui "[3/4] 安装简体中文语言包..."
     $lcDir = Join-Path $gameDir "Mod\Localize\ZH_CN"
     if (-not (Test-Path $lcDir)) { New-Item -ItemType Directory -Path $lcDir -Force | Out-Null }
     try {
-        $r3 = Sync-Tree (Join-Path $srcRoot "Localize\ZH_CN") $lcDir
-        Write-Host "      写入 $($r3.Copied) 个，跳过 $($r3.Skipped) 个已是最新的"
+        $r3 = Sync-Tree (Join-Path $srcRoot "Localize\ZH_CN") $lcDir -VerifyHash
+        Write-Ui "      写入 $($r3.Copied) 个，跳过 $($r3.Skipped) 个已是最新的"
     } catch {
-        Write-Host "      同步语言包失败：$($_.Exception.Message)" -ForegroundColor Red
-        Write-Host "      请确认游戏已关闭后重试。" -ForegroundColor Yellow
-        return
+        Write-Ui "      同步语言包失败：$($_.Exception.Message)" -Color Red
+        Write-Ui "      请确认游戏已关闭后重试。" -Color Yellow
+        return $false
     }
-    Write-Host "[4/4] 检查 MelonLoader 配置..."
+    Write-Ui "[4/4] 检查 MelonLoader 配置..."
     $loaderCfg = Join-Path $gameDir "UserData\Loader.cfg"
     if (Test-Path $loaderCfg) {
         if (Set-OfflineGeneration $loaderCfg) {
-            Write-Host "      已关闭 RemoteAPI 联网检查（force_offline_generation: false -> true）"
+            Write-Ui "      已关闭 RemoteAPI 联网检查（force_offline_generation: false -> true）"
         } else {
-            Write-Host "      RemoteAPI 联网检查已是关闭状态，跳过"
+            Write-Ui "      RemoteAPI 联网检查已是关闭状态，跳过"
         }
     } else {
-        Write-Host "      游戏还没跑过（没有 UserData\Loader.cfg），首次启动后 MelonLoader 会自己生成，跳过"
+        Write-Ui "      游戏还没跑过（没有 UserData\Loader.cfg），首次启动后 MelonLoader 会自己生成，跳过"
     }
-    Write-Host ""
+    Write-Ui ""
     if ($isUpdate) {
-        if ($oldVer -eq $newVer) { Write-Host "校验完成！当前版本 v$newVer" -ForegroundColor Green }
-        else { Write-Host "更新完成！v$oldVer  ->  v$newVer" -ForegroundColor Green }
-        Write-Host "  说明：屏蔽清单 Mods\AllAbnormalMod_blocked.txt、控制台设置等都会原样保留。" -ForegroundColor DarkGray
+        if ($oldVer -eq $newVer) { Write-Ui "校验完成！当前版本 v$newVer" -Color Green }
+        else { Write-Ui "更新完成！v$oldVer  ->  v$newVer" -Color Green }
+        Write-Ui "  说明：屏蔽清单 Mods\AllAbnormalMod_blocked.txt、控制台设置等都会原样保留。" -Color DarkGray
     } else {
-        Write-Host "安装完成！" -ForegroundColor Green
+        Write-Ui "安装完成！" -Color Green
     }
-    Write-Host "  (AllAbnormalMod by 大赢经直插白皮赢道&汐蓝)" -ForegroundColor DarkGray
-    Write-Host ""
-    Write-Host "  ==========================================================" -ForegroundColor Cyan
-    Write-Host "   >> 面板在游戏里面：没有桌面图标，也没有快捷方式 <<" -ForegroundColor Yellow
-    Write-Host "   >> 启动游戏后，在游戏里按 Home 或 Delete 就会弹出来 <<" -ForegroundColor Yellow
-    Write-Host "      （笔记本的 Home 可能要按 Fn+Home）" -ForegroundColor DarkGray
-    Write-Host "  ==========================================================" -ForegroundColor Cyan
-    Write-Host ""
-    Write-Host "  1) 从 Steam（或你的游戏启动器）正常启动游戏"
-    Write-Host "     （安装包已内置 IL2CPP 离线依赖，首次启动不需要从 GitHub 下载任何东西）"
-    Write-Host "  2) 游戏内：设置 - 语言 - 简体中文"
-    Write-Host "  3) 游戏中任意界面按 Home 或 Delete 打开 Mod 面板（它在游戏里，不是桌面图标；图鉴里也会自动出现，无需通关解锁）"
-    Write-Host "     W/S 选择   A/D 调等级   鼠标左键/右键点行切换   Home 或 Delete 再按一下关闭面板"
-    Write-Host "     面板顶部或边框按住左键可以拖动面板"
-    Write-Host "  4) （可选）想让游戏更流畅、不显示黑色控制台窗口："
-    Write-Host "     用记事本打开 <游戏目录>\UserData\Loader.cfg，把 hide_console = false 改成 true"
-    Write-Host "     （日志仍会写入 MelonLoader\Latest.log）"
-    Write-Host ""
-}
-
-# ------------------------------------------------------------------ 主流程
-
-Write-Host ""
-Write-Host "=== SiNiSistar 2「全异常状态设定」Mod 安装器 ===" -ForegroundColor Cyan
-
-# 允许直接指定游戏目录（高级用法，也方便自动化测试）
-if ($GameDir) {
-    $resolved = Resolve-GameDir $GameDir
-    if ($resolved) {
-        if ($DryRun) { Write-Host "解析结果: $resolved" -ForegroundColor Green }
-        else { Install-Into $resolved }
-    } else {
-        Write-Host "在指定的目录里没找到游戏：$GameDir" -ForegroundColor Red
-        Write-Host "请填「包含 SiNiSistar2.exe 的那个文件夹」。" -ForegroundColor Yellow
-    }
-    return
-}
-
-Write-Host "正在自动查找游戏目录（最多 $SearchSeconds 秒）..." -ForegroundColor DarkGray
-$candidates = @(Get-AllCandidates)
-
-# -DryRun 在自动搜索这条路上也要生效，不然测试时会真的写盘
-if ($DryRun) {
-    Write-Host ""
-    Write-Host "=== -DryRun：只列出找到的候选目录，不安装 ===" -ForegroundColor Green
-    if ($candidates.Count -eq 0) {
-        Write-Host "  没找到任何候选" -ForegroundColor Yellow
-    } else {
-        for ($i = 0; $i -lt $candidates.Count; $i++) {
-            $v = Get-GameVersion $candidates[$i]
-            Write-Host ("  [{0}] {1}  (版本: {2})" -f ($i + 1), $candidates[$i], $v)
-        }
-    }
-    Write-Host ""
-    return
+    Write-Ui "  (AllAbnormalMod by 大赢经直插白皮赢道&汐蓝)" -Color DarkGray
+    Write-Ui ""
+    Write-Ui "  ==========================================================" -Color Cyan
+    Write-Ui "   >> 面板在游戏里面：没有桌面图标，也没有快捷方式 <<" -Color Yellow
+    Write-Ui "   >> 启动游戏后，在游戏里按 Home 或 Delete 就会弹出来 <<" -Color Yellow
+    Write-Ui "      （笔记本的 Home 可能要按 Fn+Home）" -Color DarkGray
+    Write-Ui "  ==========================================================" -Color Cyan
+    Write-Ui ""
+    Write-Ui "  1) 从 Steam（或你的游戏启动器）正常启动游戏"
+    Write-Ui "     （安装包已内置 IL2CPP 离线依赖，首次启动不需要从 GitHub 下载任何东西）"
+    Write-Ui "  2) 游戏内：设置 - 语言 - 简体中文"
+    Write-Ui "  3) 游戏中任意界面按 Home 或 Delete 打开 Mod 面板（它在游戏里，不是桌面图标；图鉴里也会自动出现，无需通关解锁）"
+    Write-Ui "     W/S 选择   A/D 调等级   鼠标左键/右键点行切换   Home 或 Delete 再按一下关闭面板"
+    Write-Ui "     面板顶部或边框按住左键可以拖动面板"
+    Write-Ui "  4) （可选）想让游戏更流畅、不显示黑色控制台窗口："
+    Write-Ui "     用记事本打开 <游戏目录>\UserData\Loader.cfg，把 hide_console = false 改成 true"
+    Write-Ui "     （日志仍会写入 MelonLoader\Latest.log）"
+    Write-Ui ""
+    return $true
 }
 
 function Select-And-Install($list) {
     if ($list.Count -eq 1) {
-        Write-Host ""
-        Write-Host "已自动找到游戏目录：" -ForegroundColor Green
-        Install-Into $list[0]
-        return $true
+        Write-Ui ""
+        Write-Ui "已自动找到游戏目录：" -Color Green
+        [bool]$ok = Install-Into $list[0]
+        if ($ok) { return 'ok' }
+        return 'failed'
     }
-    Write-Host ""
-    Write-Host "找到多个游戏目录，请选择要安装的目录：" -ForegroundColor Green
+    Write-Ui ""
+    Write-Ui "找到多个游戏目录，请选择要安装的目录：" -Color Green
     for ($i = 0; $i -lt $list.Count; $i++) {
         $ver = Get-GameVersion $list[$i]
-        Write-Host "  [$($i+1)] $($list[$i])  (版本: $ver)"
+        Write-Ui "  [$($i+1)] $($list[$i])  (版本: $ver)"
     }
     $sel = $null
     try { $sel = Read-Host "输入编号 (1-$($list.Count))，直接回车取消" } catch { }
     if ($null -ne $sel) { $sel = $sel.Trim() }
     $idx = 0
     if ([int]::TryParse($sel, [ref]$idx) -and $idx -ge 1 -and $idx -le $list.Count) {
-        Install-Into $list[$idx-1]
-        return $true
+        [bool]$ok = Install-Into $list[$idx-1]
+        if ($ok) { return 'ok' }
+        return 'failed'
     }
-    return $false
+    return 'cancelled'
 }
 
-$done = $false
+# ------------------------------------------------------------------ 主流程
 
-if ($candidates.Count -gt 0) {
-    $done = Select-And-Install $candidates
-}
+try {
+    Write-Ui ""
+    Write-Ui "=== SiNiSistar 2「全异常状态设定」Mod 安装器 ===" -Color Cyan
 
-# 没找到、或者选择时取消了 -> 让玩家手填，填错可以重填
-if (-not $done) {
-    Write-Host ""
+    # 允许直接指定游戏目录（高级用法，也方便自动化测试）
+    if ($GameDir) {
+        $resolved = Resolve-GameDir $GameDir
+        if ($resolved) {
+            if ($DryRun) {
+                Write-Ui "解析结果: $resolved" -Color Green
+                exit 0
+            }
+            [bool]$ok = Install-Into $resolved
+            if (-not $ok) { exit 1 }
+            exit 0
+        } else {
+            Write-Ui "在指定的目录里没找到游戏：$GameDir" -Color Red
+            Write-Ui "请填「包含 SiNiSistar2.exe 的那个文件夹」。" -Color Yellow
+            exit 1
+        }
+    }
+
+    Write-Ui "正在自动查找游戏目录（最多 $SearchSeconds 秒）..." -Color DarkGray
+    $candidates = @(Get-AllCandidates)
+
+    # -DryRun 在自动搜索这条路上也要生效，不然测试时会真的写盘
+    if ($DryRun) {
+        Write-Ui ""
+        Write-Ui "=== -DryRun：只列出找到的候选目录，不安装 ===" -Color Green
+        if ($candidates.Count -eq 0) {
+            Write-Ui "  没找到任何候选" -Color Yellow
+        } else {
+            for ($i = 0; $i -lt $candidates.Count; $i++) {
+                $v = Get-GameVersion $candidates[$i]
+                Write-Ui ("  [{0}] {1}  (版本: {2})" -f ($i + 1), $candidates[$i], $v)
+            }
+        }
+        Write-Ui ""
+        exit 0
+    }
+
+    $state = 'cancelled'
+    if ($candidates.Count -gt 0) {
+        $state = Select-And-Install $candidates
+    }
+
+    if ($state -eq 'ok') { exit 0 }
+    if ($state -eq 'failed') { exit 1 }
+
+    # 没找到、或者多选目录时取消了选择 -> 让玩家手填，填错可以重填
+    Write-Ui ""
     if ($candidates.Count -eq 0) {
-        Write-Host "没能自动找到游戏目录。麻烦手动填一下。" -ForegroundColor Yellow
+        Write-Ui "没能自动找到游戏目录。麻烦手动填一下。" -Color Yellow
     }
-    Write-Host ""
-    Write-Host "怎么填（任选一种都行）：" -ForegroundColor Cyan
-    Write-Host "  1. 打开游戏文件夹，找到 SiNiSistar2.exe"
-    Write-Host "     右键它 -> 打开文件所在的位置 -> 点地址栏复制路径"
-    Write-Host "  2. 或者直接把「有 SiNiSistar2.exe 的那个文件夹」拖进这个窗口"
-    Write-Host "     （拖进来如果带引号也没关系，会自动去掉）"
-    Write-Host "  3. 填上一级文件夹也可以，会自动往下找。"
-    Write-Host ""
-    Write-Host "  注意：不要填 exe 文件本身以外的无关目录；填 SiNiSistar2.exe 也能认。" -ForegroundColor DarkGray
-    Write-Host ""
+    Write-Ui ""
+    Write-Ui "怎么填（任选一种都行）：" -Color Cyan
+    Write-Ui "  1. 打开游戏文件夹，找到 SiNiSistar2.exe"
+    Write-Ui "     右键它 -> 打开文件所在的位置 -> 点地址栏复制路径"
+    Write-Ui "  2. 或者直接把「有 SiNiSistar2.exe 的那个文件夹」拖进这个窗口"
+    Write-Ui "     （拖进来如果带引号也没关系，会自动去掉）"
+    Write-Ui "  3. 填上一级文件夹也可以，会自动往下找。"
+    Write-Ui ""
+    Write-Ui "  注意：不要填 exe 文件本身以外的无关目录；填 SiNiSistar2.exe 也能认。" -Color DarkGray
+    Write-Ui ""
 
+    $done = $false
+    $abortedOnInstall = $false
     for ($attempt = 1; $attempt -le 5; $attempt++) {
         $manual = $null
         try { $manual = Read-Host "请粘贴或拖入游戏目录（直接回车退出）" } catch { }
         if ([string]::IsNullOrWhiteSpace($manual)) {
-            Write-Host "已取消安装。" -ForegroundColor Yellow
+            Write-Ui "已取消安装。" -Color Yellow
             break
         }
         $resolved = Resolve-GameDir $manual
         if ($resolved) {
-            Install-Into $resolved
-            $done = $true
+            [bool]$ok = Install-Into $resolved
+            if ($ok) { $done = $true } else { $abortedOnInstall = $true }
             break
         }
-        Write-Host "这个路径里没找到游戏。再试一次吧（还能试 $(5 - $attempt) 次）：" -ForegroundColor Red
-        Write-Host "  你填的是：$manual" -ForegroundColor DarkGray
+        Write-Ui "这个路径里没找到游戏。再试一次吧（还能试 $(5 - $attempt) 次）：" -Color Red
+        Write-Ui "  你填的是：$manual" -Color DarkGray
     }
 
     if (-not $done) {
-        Write-Host ""
-        Write-Host "安装取消。可以去视频评论区留言告诉我你的游戏装在哪，我来适配。" -ForegroundColor Yellow
+        if (-not $abortedOnInstall) {
+            Write-Ui ""
+            Write-Ui "安装取消。可以去视频评论区留言告诉我你的游戏装在哪，我来适配。" -Color Yellow
+        }
+        exit 1
     }
+    exit 0
+} catch {
+    Write-Ui ""
+    Write-Ui ("  [错误] 安装过程发生异常：" + $_.Exception.Message) -Color Red
+    Write-Ui "  可尝试右键「在终端中打开」手动执行 .\install.ps1，或参考 README.md 手动安装。" -Color Yellow
+    exit 1
 }

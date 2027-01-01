@@ -96,6 +96,14 @@ public class PanelInput : MonoBehaviour
 		_hasSelection = false;
 	}
 
+	[HideFromIl2Cpp]
+	public void SyncSelection(int index, bool hasSelection)
+	{
+		int count = Main.Rows.Count;
+		_selected = (count > 0) ? Mathf.Clamp(index, 0, count - 1) : 0;
+		_hasSelection = hasSelection && count > 0;
+	}
+
 	/// <summary>
 	/// 每帧处理键盘输入；面板未显示时直接跳过，异常只记录一次（避免刷屏）。
 	/// </summary>
@@ -129,11 +137,11 @@ public class PanelInput : MonoBehaviour
 	/// </summary>
 	private Keyboard GetKeyboard()
 	{
-		if (_kb != null)
+		if (Time.unscaledTime < _kbRetry)
 		{
 			try
 			{
-				if (_kb.added)
+				if (_kb != null && _kb.added)
 				{
 					return _kb;
 				}
@@ -141,33 +149,37 @@ public class PanelInput : MonoBehaviour
 			catch
 			{
 			}
-			_kb = null;
-		}
-		if (Time.unscaledTime < _kbRetry)
-		{
 			return null;
 		}
-		_kbRetry = Time.unscaledTime + 1f;
 		try
 		{
-			_kb = Keyboard.current;
+			Keyboard current = Keyboard.current;
+			if (current != null && current.added)
+			{
+				_kb = current;
+				return current;
+			}
+			_kb = null;
+			return null;
 		}
 		catch
 		{
+			_kb = null;
+			_kbRetry = Time.unscaledTime + 1f;
+			return null;
 		}
-		return _kb;
 	}
 
 	/// <summary>
-	/// 取当前鼠标设备；重试节流策略与 GetKeyboard 相同。
+	/// 实时取当前鼠标设备；异常时按 1 秒节流重试。
 	/// </summary>
 	private Mouse GetMouse()
 	{
-		if (_mouse != null)
+		if (Time.unscaledTime < _mouseRetry)
 		{
 			try
 			{
-				if (_mouse.added)
+				if (_mouse != null && _mouse.added)
 				{
 					return _mouse;
 				}
@@ -175,21 +187,25 @@ public class PanelInput : MonoBehaviour
 			catch
 			{
 			}
-			_mouse = null;
-		}
-		if (Time.unscaledTime < _mouseRetry)
-		{
 			return null;
 		}
-		_mouseRetry = Time.unscaledTime + 1f;
 		try
 		{
-			_mouse = Mouse.current;
+			Mouse current = Mouse.current;
+			if (current != null && current.added)
+			{
+				_mouse = current;
+				return current;
+			}
+			_mouse = null;
+			return null;
 		}
 		catch
 		{
+			_mouse = null;
+			_mouseRetry = Time.unscaledTime + 1f;
+			return null;
 		}
-		return _mouse;
 	}
 
 	/// <summary>
@@ -220,7 +236,7 @@ public class PanelInput : MonoBehaviour
 		}
 		else
 		{
-			_repeatMoveTimer += Time.deltaTime;
+			_repeatMoveTimer += Mathf.Min(Time.unscaledDeltaTime, RepeatInterval);
 		}
 		// 累积到一个间隔就触发一次重复。
 		bool moveRepeatReady = _repeatMoveTimer >= RepeatInterval;
@@ -264,7 +280,7 @@ public class PanelInput : MonoBehaviour
 		}
 		else
 		{
-			_repeatLevelTimer += Time.deltaTime;
+			_repeatLevelTimer += Mathf.Min(Time.unscaledDeltaTime, RepeatInterval);
 		}
 		bool levelRepeatReady = _repeatLevelTimer >= RepeatInterval;
 		if (levelRepeatReady)
@@ -298,6 +314,10 @@ public class PanelInput : MonoBehaviour
 		{
 			// 翻页步长 = 视口高度能放下的整行数（至少 1 行）。
 			float rowStride = Mathf.Max(1f, _ui.RowH + _ui.RowSpacing);
+			if (!_hasSelection && (pageDownPressed || pageUpPressed))
+			{
+				_selected = Mathf.Clamp(Mathf.FloorToInt(_ui.ScrollY / rowStride), 0, rowCount - 1);
+			}
 			int pageRows = Mathf.Max(1, Mathf.FloorToInt(_ui.ViewHeight / rowStride));
 			if (pageDownPressed)
 			{
@@ -344,6 +364,12 @@ public class PanelInput : MonoBehaviour
 	{
 		if (Main.Rows.Count != 0)
 		{
+			if (!_hasSelection && _ui != null)
+			{
+				float rowStride = Mathf.Max(1f, _ui.RowH + _ui.RowSpacing);
+				_selected = Mathf.Clamp(Mathf.FloorToInt(_ui.ScrollY / rowStride), 0, Main.Rows.Count - 1);
+				ApplySelection();
+			}
 			Main.AdjustRowLevel(Main.Rows[Mathf.Clamp(_selected, 0, Main.Rows.Count - 1)], dir);
 		}
 	}
@@ -365,14 +391,14 @@ public class PanelInput : MonoBehaviour
 	/// </summary>
 	public void LateUpdate()
 	{
-		Mouse mouse = GetMouse();
-		if (mouse == null)
-		{
-			return;
-		}
 		try
 		{
 			if (_ui == null || _ui.Root == null || !_ui.Root.activeSelf)
+			{
+				return;
+			}
+			Mouse mouse = GetMouse();
+			if (mouse == null)
 			{
 				return;
 			}
@@ -394,6 +420,11 @@ public class PanelInput : MonoBehaviour
 			bool rightClick = mouse.rightButton.wasPressedThisFrame;
 			if (_dragging)
 			{
+				if (!Application.isFocused)
+				{
+					_dragging = false;
+					return;
+				}
 				if (mouse.leftButton.isPressed)
 				{
 					Vector2 screenDelta = mousePos - _dragLastScreen;
@@ -466,8 +497,8 @@ public class PanelInput : MonoBehaviour
 			}
 			int hitRow = -1;
 			Vector2 localPoint = default(Vector2);
-			// 把鼠标屏幕坐标换算到 Content 的本地坐标，才能按 y 反推行号。
-			if (_ui.Content != null && Main.Rows.Count > 0 && RectTransformUtility.ScreenPointToLocalPointInRectangle(_ui.Content, mousePos, pickCam, out localPoint))
+			// 必须先确认鼠标落在可视列表 Viewport 内，防止点中上下留白后隔空命中被 RectMask2D 裁掉的隐藏行。
+			if (_ui.Content != null && Main.Rows.Count > 0 && PointInRect(_ui.Viewport, mousePos, pickCam) && RectTransformUtility.ScreenPointToLocalPointInRectangle(_ui.Content, mousePos, pickCam, out localPoint))
 			{
 				float rowStride = Mathf.Max(1f, _ui.RowH + _ui.RowSpacing);
 				// 只有横向落在内容中线两侧才算命中，避免点到内容区外的空白仍切换行。

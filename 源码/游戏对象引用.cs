@@ -65,6 +65,8 @@ public class GameObjectsRef
 
 	public bool RowsDirty;
 
+	internal PanelInput Input;
+
 	private string _lastScrollText;
 
 	/// <summary>
@@ -145,10 +147,12 @@ public class GameObjectsRef
 		{
 			Vector2 anchoredPosition = RootRect.anchoredPosition + screenDelta;
 			Rect panelRect = RootRect.rect;
-			// 水平方向：面板右边缘不能越过画布左边缘（width - canvasW 是负的下限）。
-			anchoredPosition.x = Mathf.Clamp(anchoredPosition.x, panelRect.width - canvasW, 0f);
+			// 水平方向：防止极端窗口下 panelRect.width > canvasW 时 min > max 夹取异常。
+			float minX = Mathf.Min(0f, panelRect.width - canvasW);
+			anchoredPosition.x = Mathf.Clamp(anchoredPosition.x, minX, 0f);
 			// 垂直方向：以面板中心对齐画布中心为基准，按半高对称夹取。
-			anchoredPosition.y = Mathf.Clamp(anchoredPosition.y, panelRect.height * 0.5f - canvasH * 0.5f, canvasH * 0.5f - panelRect.height * 0.5f);
+			float maxY = Mathf.Max(0f, (canvasH - panelRect.height) * 0.5f);
+			anchoredPosition.y = Mathf.Clamp(anchoredPosition.y, 0f - maxY, maxY);
 			RootRect.anchoredPosition = anchoredPosition;
 		}
 		catch

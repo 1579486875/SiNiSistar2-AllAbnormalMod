@@ -265,6 +265,8 @@ public class Main : MelonMod
 
 	private static float _lastActiveSyncTime;
 
+	private static bool _quitting;
+
 	/// <summary>模组版本号（Major.Minor.Build），取自程序集版本；读取失败时返回 “?”。</summary>
 	internal static string ModVersion
 	{
@@ -433,6 +435,10 @@ public class Main : MelonMod
 	/// <summary>MelonLoader 每帧回调：带冷却地调用 Tick()，并把反复出现的异常降频打印。</summary>
 	public override void OnUpdate()
 	{
+		if (_quitting)
+		{
+			return;
+		}
 		if (Time.unscaledTime < _tickCooldown)
 		{
 			return;
@@ -459,6 +465,11 @@ public class Main : MelonMod
 	/// <summary>退出时释放所有行引用、名称缓存与 UI 引用，避免 IL2CPP 对象在卸载后被持有。</summary>
 	public override void OnApplicationQuit()
 	{
+		if (_quitting)
+		{
+			return;
+		}
+		_quitting = true;
 		try
 		{
 			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] shutdown, releasing " + Rows.Count + " row refs. 大赢经直插白皮赢道&汐蓝");
@@ -496,6 +507,10 @@ public class Main : MelonMod
 	/// <summary>场景切换后重置按需加载缓存，让所有行重新拉取数据。</summary>
 	public override void OnSceneWasLoaded(int buildIndex, string sceneName)
 	{
+		if (_quitting)
+		{
+			return;
+		}
 		try
 		{
 			ResetLoadCache();
@@ -529,7 +544,7 @@ public class Main : MelonMod
 	/// </summary>
 	public override void OnSceneWasUnloaded(int buildIndex, string sceneName)
 	{
-		if (!_keepAcrossScene)
+		if (_quitting || !_keepAcrossScene)
 		{
 			return;
 		}
@@ -1018,6 +1033,10 @@ public class Main : MelonMod
 	/// <summary>面板主循环：负责面板重建、显示与隐藏、按需加载，以及行的节流刷新。</summary>
 	private static void Tick()
 	{
+		if (_quitting)
+		{
+			return;
+		}
 		if (_hintWarnUntil > 0f && Time.unscaledTime >= _hintWarnUntil)
 		{
 			RestoreHint();
@@ -1183,10 +1202,10 @@ public class Main : MelonMod
 						openKeySource = "Home/Delete (LegacyFallback)";
 					}
 				}
-				catch (Exception ex)
+				catch
 				{
 					_legacyInputUsable = false;
-					MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Legacy Input fallback disabled: " + ex.GetType().Name);
+					MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Legacy Input API not active in this game; using InputSystem only.");
 				}
 			}
 			if (openKeyPressed)

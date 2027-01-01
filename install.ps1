@@ -14,7 +14,7 @@ param(
 $ErrorActionPreference = "Stop"
 $script:PlainConsole = $false
 
-# 控制台安全输出：个别旧版控制台在 chcp 65001 下调用 Write-Ui -ForegroundColor
+# 控制台安全输出：个别旧版控制台在 chcp 65001 下调用 Write-Host -ForegroundColor
 # 会触发 Win32 0x1F（写入控制台输出缓冲区失败），命中一次后自动降级为纯文本输出。
 function Write-Ui {
     param(
@@ -24,9 +24,9 @@ function Write-Ui {
     if (-not $script:PlainConsole) {
         try {
             if ([string]::IsNullOrEmpty($Color)) {
-                Write-Ui $Text
+                Write-Host $Text
             } else {
-                Write-Ui $Text -Color $Color
+                Write-Host $Text -ForegroundColor $Color
             }
             return
         } catch {

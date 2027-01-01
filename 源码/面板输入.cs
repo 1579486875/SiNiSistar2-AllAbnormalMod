@@ -9,7 +9,7 @@ namespace AllAbnormalMod;
 
 /// <summary>
 /// 面板输入控制器（挂在面板根对象上）：统一轮询键盘与鼠标输入。
-/// 键盘：W/S 上下选行、A/D 调整等级、PageUp/PageDown 翻页、End 跳到最后一行、Home/Delete/Backspace 关闭面板。
+/// 键盘：W/S 上下选行、A/D 调整等级、PageUp/PageDown 翻页、End 跳到最后一行、Home/Delete/F9/Backspace 关闭面板。
 /// 鼠标：滚轮滚动列表、左键或右键点击某行切换其开关、按住标题栏或面板边缘拖动整个面板。
 /// </summary>
 public class PanelInput : MonoBehaviour
@@ -297,7 +297,7 @@ public class PanelInput : MonoBehaviour
 			AdjustLevel(levelUp ? 1 : (-1));
 		}
 		// 打开面板的那一帧不响应关闭键，否则开与关会在同一帧互相抵消。
-		if (Main.OpenedFrame != Time.frameCount && (keyboard.homeKey.wasPressedThisFrame || keyboard.deleteKey.wasPressedThisFrame || keyboard.backspaceKey.wasPressedThisFrame))
+		if (Main.OpenedFrame != Time.frameCount && (keyboard.homeKey.wasPressedThisFrame || keyboard.deleteKey.wasPressedThisFrame || keyboard.f9Key.wasPressedThisFrame || keyboard.backspaceKey.wasPressedThisFrame))
 		{
 			Main.ClosePanelByUser();
 			return;

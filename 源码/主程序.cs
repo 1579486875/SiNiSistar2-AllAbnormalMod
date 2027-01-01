@@ -901,13 +901,13 @@ public class Main : MelonMod
 		PanelVisible = false;
 		_suppressAutoShow = true;
 		_pendingConfirmType = 0;
-		// 记录关闭帧，避免同一帧内又被 Home/Delete 立刻打开。
+		// 记录关闭帧，避免同一帧内又被 Home/Delete/F9 立刻打开。
 		ClosedFrame = Time.frameCount;
 		if (UI != null)
 		{
 			UI.HideAuto();
 		}
-		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Panel closed by Home/Delete/Backspace.");
+		MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Panel closed by Home/Delete/F9/Backspace.");
 	}
 
 	/// <summary>取得图鉴条件 UI（GalleryConditionUI）：优先用缓存，0.5 秒内只尝试搜索一次。</summary>
@@ -1181,11 +1181,11 @@ public class Main : MelonMod
 			try
 			{
 				Keyboard cachedKeyboard = GetCachedKeyboard();
-				// 同一帧刚关闭过就不再响应开关，防止抖一下又被打开。
-				if (cachedKeyboard != null && ClosedFrame != Time.frameCount && (cachedKeyboard.homeKey.wasPressedThisFrame || cachedKeyboard.deleteKey.wasPressedThisFrame))
+				// 同一帧刚关闭过就不再响应开关，防止抖一下又被打开（F9 方便无独立 Home/Delete 的笔记本用户）。
+				if (cachedKeyboard != null && ClosedFrame != Time.frameCount && (cachedKeyboard.homeKey.wasPressedThisFrame || cachedKeyboard.deleteKey.wasPressedThisFrame || cachedKeyboard.f9Key.wasPressedThisFrame))
 				{
 					openKeyPressed = true;
-					openKeySource = "Home/Delete";
+					openKeySource = "Home/Delete/F9";
 				}
 			}
 			catch (Exception ex)
@@ -1196,10 +1196,10 @@ public class Main : MelonMod
 			{
 				try
 				{
-					if (Application.isFocused && (Input.GetKeyDown(KeyCode.Home) || Input.GetKeyDown(KeyCode.Delete)))
+					if (Application.isFocused && (Input.GetKeyDown(KeyCode.Home) || Input.GetKeyDown(KeyCode.Delete) || Input.GetKeyDown(KeyCode.F9)))
 					{
 						openKeyPressed = true;
-						openKeySource = "Home/Delete (LegacyFallback)";
+						openKeySource = "Home/Delete/F9 (LegacyFallback)";
 					}
 				}
 				catch
@@ -1367,6 +1367,7 @@ public class Main : MelonMod
 			// 就丢了。这里补一次，保证「开着保留 + 中途改分辨率」时提示栏还是对的。
 			RefreshCarryHint();
 			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] Mod panel ready.");
+			MelonLogger.Msg("[AllAbnormalMod][DYJ-CBWP-YD-XL] 就绪：按 Home / Delete / F9 打开或关闭异常状态面板（笔记本用户建议直接按 F9）。");
 			return true;
 		}
 		catch (Exception ex)

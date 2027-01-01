@@ -307,8 +307,8 @@ function Resolve-GameDir([string]$raw) {
     if ($p -match '\.exe$') {
         try { $p = Split-Path -Path $p -Parent } catch { return $null }
     }
-    # 填了 Data 目录 -> 取父目录
-    if ($p -match '_Data$') {
+    # 填了 Data 目录 -> 取父目录（先确认它本身不是游戏根目录，防外层文件夹名恰好以 _Data 结尾时误砍一层）
+    if ($p -match '_Data$' -and -not (Test-GameDir $p)) {
         try { $p = Split-Path -Path $p -Parent } catch { return $null }
     }
 
@@ -516,12 +516,25 @@ function Get-DllVersion($dllPath) {
 
 # 按需同步：文件大小一样就跳过，只复制真正有变化的。
 # 更新时通常只有 AllAbnormalMod.dll 变了，几秒钟就能装完。
-function Sync-Tree($srcDir, $dstDir, [switch]$VerifyHash) {
+function Sync-Tree($srcDir, $dstDir, [switch]$VerifyHash, [string[]]$SkipPrefixes = @()) {
     $copied = 0
     $skipped = 0
     if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
     foreach ($f in (Get-ChildItem $srcDir -Recurse -File -ErrorAction SilentlyContinue)) {
         $rel = $f.FullName.Substring($srcDir.Length).TrimStart("\")
+        $shouldSkipPrefix = $false
+        if ($SkipPrefixes -and $SkipPrefixes.Count -gt 0) {
+            foreach ($pfx in $SkipPrefixes) {
+                if (-not [string]::IsNullOrEmpty($pfx) -and $rel.StartsWith($pfx, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $shouldSkipPrefix = $true
+                    break
+                }
+            }
+        }
+        if ($shouldSkipPrefix) {
+            $skipped++
+            continue
+        }
         $target = Join-Path $dstDir $rel
         $targetParent = Split-Path $target -Parent
         if (-not (Test-Path $targetParent)) { New-Item -ItemType Directory -Path $targetParent -Force | Out-Null }
@@ -605,6 +618,22 @@ function Test-NonAsciiPath([string]$dir) {
     return $false
 }
 
+function Get-NonAsciiSegments([string]$dir) {
+    $hits = New-Object System.Collections.ArrayList
+    if ([string]::IsNullOrEmpty($dir)) { return @() }
+    foreach ($seg in ($dir -split '[\\/]+')) {
+        if ([string]::IsNullOrEmpty($seg)) { continue }
+        $hasNonAscii = $false
+        foreach ($ch in $seg.ToCharArray()) {
+            if ([int]$ch -gt 127) { $hasNonAscii = $true; break }
+        }
+        if ($hasNonAscii -and -not ($hits -contains $seg)) {
+            [void]$hits.Add($seg)
+        }
+    }
+    return @($hits.ToArray())
+}
+
 function Install-Into($gameDir) {
     $srcRoot = Join-Path $PSScriptRoot "ModData"
 
@@ -638,6 +667,7 @@ function Install-Into($gameDir) {
     }
 
     # ---- 装之前先查几个会直接导致失败的环境问题，别等写一半才炸 ----
+    $missingDotNet6 = $false
     if (-not $DryRun) {
         # ① 游戏开着：Mods\AllAbnormalMod.dll 和 MelonLoader 的 dll 都被锁，
         #    写到一半必然抛异常，留下「框架新、mod 旧」这类半更新状态。
@@ -657,9 +687,64 @@ function Install-Into($gameDir) {
             return $false
         }
 
+        # ①.5 误装在 2023 年「動作確認用ROM」（Mono 编译开发测试版）：缺少正式版的 GameAssembly.dll
+        $gameAsmPath = Join-Path $gameDir "GameAssembly.dll"
+        if (-not (Test-Path -LiteralPath $gameAsmPath -PathType Leaf)) {
+            $isMonoRom = $false
+            if (Test-Path -LiteralPath (Join-Path $gameDir "MonoBleedingEdge") -PathType Container) {
+                $isMonoRom = $true
+            } else {
+                foreach ($dd in (Get-ChildItem -LiteralPath $gameDir -Filter "*_Data" -Directory -ErrorAction SilentlyContinue)) {
+                    if (Test-Path -LiteralPath (Join-Path $dd.FullName "Managed") -PathType Container) {
+                        $isMonoRom = $true
+                        break
+                    }
+                }
+            }
+            if ($isMonoRom) {
+                Write-Ui ""
+                Write-Ui "==========================================================" -Color Red
+                Write-Ui "  【重要】这个目录不是正式版游戏，无法运行本 Mod" -Color Red
+                Write-Ui ""
+                Write-Ui "    $gameDir" -Color Yellow
+                Write-Ui ""
+                Write-Ui "  检测到它是 2023 年「動作確認用ROM」（Mono 编译测试版）：" -Color Yellow
+                Write-Ui "  目录里没有正式版必须的 GameAssembly.dll（存在 MonoBleedingEdge / Managed）。" -Color DarkGray
+                Write-Ui "  本 Mod 基于 IL2CPP 正式版（v1.0.1 ~ v1.3.1）开发，接口完全不同。" -Color Yellow
+                Write-Ui ""
+                Write-Ui "  解决办法：请改为选择包含 GameAssembly.dll 的正式版游戏目录。" -Color White
+                Write-Ui "==========================================================" -Color Red
+                Write-Ui ""
+                return $false
+            }
+        }
+
+        # ①.6 SiNiSistar2_Data 被改名（如 SiNiSistar2_Data-备份），导致启动报错 Data folder not found
+        $exeExists = Test-Path -LiteralPath (Join-Path $gameDir "SiNiSistar2.exe") -PathType Leaf
+        $stdDataExists = Test-Path -LiteralPath (Join-Path $gameDir "SiNiSistar2_Data") -PathType Container
+        if ($exeExists -and -not $stdDataExists) {
+            $renamedData = @(Get-ChildItem -LiteralPath $gameDir -Filter "*_Data*" -Directory -ErrorAction SilentlyContinue)
+            Write-Ui ""
+            Write-Ui "==========================================================" -Color Red
+            Write-Ui "  【重要】游戏数据目录 SiNiSistar2_Data 不存在（疑似被改名）" -Color Red
+            Write-Ui ""
+            if ($renamedData.Count -gt 0) {
+                Write-Ui ("  在目录中发现其它 Data 文件夹：" + (($renamedData | ForEach-Object { $_.Name }) -join "、")) -Color Yellow
+            }
+            Write-Ui "  主程序 SiNiSistar2.exe 写死了只认「SiNiSistar2_Data」这个名字，" -Color Yellow
+            Write-Ui "  改了名字游戏自己就会弹窗「Data folder not found」彻底打不开。" -Color Yellow
+            Write-Ui ""
+            Write-Ui "  解决办法：请把它改回原名 SiNiSistar2_Data，然后重新运行 install.bat。" -Color White
+            Write-Ui "  （避坑：要改纯英文路径时，只能改最外层游戏文件夹，里面所有名字一律别动！）" -Color DarkGray
+            Write-Ui "==========================================================" -Color Red
+            Write-Ui ""
+            return $false
+        }
+
         # ② .NET 运行时：必须存在 x64 的 6.x
         $dn = Test-DotNetRuntime
         if (-not $dn.Ok) {
+            $missingDotNet6 = $true
             Write-Ui ""
             Write-Ui "==========================================================" -Color Yellow
             Write-Ui "  【注意】没检测到 x64 的 .NET 6 运行时" -Color Yellow
@@ -734,14 +819,23 @@ function Install-Into($gameDir) {
     }
 
     if ((Test-NonAsciiPath $gameDir) -and -not $DryRun) {
+        $badSegs = @(Get-NonAsciiSegments $gameDir)
         Write-Ui ""
         Write-Ui "==========================================================" -Color Red
         Write-Ui "  【重要】这个游戏路径里有中文或其他非英文字符" -Color Red
         Write-Ui ""
         Write-Ui "    $gameDir" -Color Yellow
         Write-Ui ""
+        if ($badSegs.Count -gt 0) {
+            Write-Ui ("  共有 " + $badSegs.Count + " 段目录含非英文字符（每一段都必须改成纯英文）：") -Color Red
+            for ($si = 0; $si -lt $badSegs.Count; $si++) {
+                Write-Ui ("    [" + ($si + 1) + "] " + $badSegs[$si]) -Color Yellow
+            }
+            Write-Ui "  常见踩坑：只改了最里层或最外层，中间层还留着中文父文件夹，游戏一样会启动失败。" -Color DarkGray
+            Write-Ui ""
+        }
         Write-Ui "  MelonLoader 遇到这种路径会启动失败 —— 文件能装进去，" -Color Yellow
-        Write-Ui "  但进游戏后按 Home / Delete 不会有任何反应。" -Color Yellow
+        Write-Ui "  但进游戏后按 Home / Delete / F9 不会有任何反应。" -Color Yellow
         Write-Ui ""
         Write-Ui "  这是 MelonLoader 自身的 bug（官方 issue #910，至今未修），" -Color DarkGray
         Write-Ui "  与本 Mod 无关。解决办法：" -Color DarkGray
@@ -837,8 +931,17 @@ function Install-Into($gameDir) {
             return $false
         }
     }
+    $mlSkipPrefixes = @()
+    $existingIl2cppDll = Join-Path $gameDir "MelonLoader\Il2CppAssemblies\Il2CppSiNiSistar2.dll"
+    if ($ver -ne "?" -and (Test-Path -LiteralPath $existingIl2cppDll -PathType Leaf)) {
+        $verNumOnly = ($ver -split '-')[0] -replace "[^0-9.]", ""
+        if (-not [string]::IsNullOrEmpty($verNumOnly) -and -not ($verNumOnly -match '^1\.3\.1(\.|$)')) {
+            $mlSkipPrefixes = @("Il2CppAssemblies\")
+            Write-Ui "      [保护] 游戏版本为 $ver（非 1.3.1）且已有本地生成的 Il2CppAssemblies，已跳过覆盖" -Color Yellow
+        }
+    }
     try {
-        $r1 = Sync-Tree (Join-Path $srcRoot "MelonLoader") (Join-Path $gameDir "MelonLoader")
+        $r1 = Sync-Tree (Join-Path $srcRoot "MelonLoader") (Join-Path $gameDir "MelonLoader") -SkipPrefixes $mlSkipPrefixes
         Write-Ui "      写入 $($r1.Copied) 个，跳过 $($r1.Skipped) 个已是最新的"
     } catch {
         Write-Ui "      同步 MelonLoader 失败：$($_.Exception.Message)" -Color Red
@@ -894,20 +997,61 @@ function Install-Into($gameDir) {
     Write-Ui ""
     Write-Ui "  ==========================================================" -Color Cyan
     Write-Ui "   >> 面板在游戏里面：没有桌面图标，也没有快捷方式 <<" -Color Yellow
-    Write-Ui "   >> 启动游戏后，在游戏里按 Home 或 Delete 就会弹出来 <<" -Color Yellow
-    Write-Ui "      （笔记本的 Home 可能要按 Fn+Home）" -Color DarkGray
+    Write-Ui "   >> 启动游戏后，在游戏里按 Home / Delete / F9 就会弹出来 <<" -Color Yellow
+    Write-Ui "      （笔记本推荐直接按 F9，免去 Fn 组合键）" -Color DarkGray
     Write-Ui "  ==========================================================" -Color Cyan
     Write-Ui ""
     Write-Ui "  1) 从 Steam（或你的游戏启动器）正常启动游戏"
     Write-Ui "     （安装包已内置 IL2CPP 离线依赖，首次启动不需要从 GitHub 下载任何东西）"
     Write-Ui "  2) 游戏内：设置 - 语言 - 简体中文"
-    Write-Ui "  3) 游戏中任意界面按 Home 或 Delete 打开 Mod 面板（它在游戏里，不是桌面图标；图鉴里也会自动出现，无需通关解锁）"
-    Write-Ui "     W/S 选择   A/D 调等级   鼠标左键/右键点行切换   Home 或 Delete 再按一下关闭面板"
+    Write-Ui "  3) 游戏中任意界面按 Home / Delete / F9 打开 Mod 面板（它在游戏里，不是桌面图标；图鉴里也会自动出现，无需通关解锁）"
+    Write-Ui "     W/S 选择   A/D 调等级   鼠标左键/右键点行切换   再按一次 Home / Delete / F9 关闭面板"
     Write-Ui "     面板顶部或边框按住左键可以拖动面板"
     Write-Ui "  4) （可选）想让游戏更流畅、不显示黑色控制台窗口："
     Write-Ui "     用记事本打开 <游戏目录>\UserData\Loader.cfg，把 hide_console = false 改成 true"
     Write-Ui "     （日志仍会写入 MelonLoader\Latest.log）"
     Write-Ui ""
+    $insideMode = "none"
+    try {
+        $srcRootNorm = ([System.IO.Path]::GetFullPath($PSScriptRoot)).TrimEnd('\')
+        $dstRootNorm = ([System.IO.Path]::GetFullPath($gameDir)).TrimEnd('\')
+        if ($srcRootNorm.Equals($dstRootNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $insideMode = "same"
+        } elseif ($srcRootNorm.StartsWith(($dstRootNorm + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            $insideMode = "sub"
+        }
+    } catch { }
+    if ($insideMode -eq "sub") {
+        Write-Ui ("  [提示] 你把安装包解压在了游戏目录里面 —— 装好后可以将安装包文件夹「" + (Split-Path -Leaf $PSScriptRoot) + "」整个删掉，避免占空间。") -Color Yellow
+        Write-Ui ""
+    } elseif ($insideMode -eq "same") {
+        Write-Ui "  [提示] 检测到安装包文件直接解压散落在游戏根目录中；装完后无需保留安装器，但请注意勿误删游戏本体文件。" -Color Yellow
+        Write-Ui ""
+    }
+    if ($missingDotNet6) {
+        Write-Ui "==========================================================" -Color Yellow
+        Write-Ui "  【重要提醒】文件已装好，但本机仍缺少 x64 的 .NET 6 运行时" -Color Yellow
+        Write-Ui "  现在直接启动游戏，极大概率报错 Failed to load il2cpp / hostfxr！" -Color Red
+        Write-Ui ""
+        Write-Ui "  方式一（官网下载，请选 Desktop Runtime 的 x64 安装包）：" -Color White
+        Write-Ui "      https://dotnet.microsoft.com/download/dotnet/6.0" -Color Cyan
+        Write-Ui "  方式二（在 PowerShell / 终端执行一行命令自动装）：" -Color White
+        Write-Ui "      winget install Microsoft.DotNet.DesktopRuntime.6 -a x64" -Color Cyan
+        Write-Ui "==========================================================" -Color Yellow
+        $canPromptBrowser = $false
+        try {
+            $isNonInteractiveArg = ([Environment]::GetCommandLineArgs() -contains '-NonInteractive')
+            $canPromptBrowser = [Environment]::UserInteractive -and (-not [Console]::IsInputRedirected) -and (-not $isNonInteractiveArg)
+        } catch { }
+        if ($canPromptBrowser) {
+            $openDn = "n"
+            try { $openDn = Read-Host "  是否现在用浏览器打开 .NET 6 官方下载页？(y/N)" } catch { }
+            if ($null -ne $openDn -and ($openDn.Trim() -eq "y" -or $openDn.Trim() -eq "Y")) {
+                try { Start-Process "https://dotnet.microsoft.com/download/dotnet/6.0" } catch { }
+            }
+        }
+        Write-Ui ""
+    }
     return $true
 }
 
